@@ -449,6 +449,7 @@ def _editor_row(row: pd.Series, group: pd.DataFrame, *, showdown: bool) -> dict:
             **{key: value for key, value in record.items() if key not in {"Include", "Lock"}},
         }
     for column in (
+        "ProjectionSource",
         "Sleeper",
         "Delta",
         "AvgPointsPerGame",
