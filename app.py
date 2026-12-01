@@ -157,8 +157,8 @@ from src.sleeper import (
     scoring_approximation_lines,
     scoring_fallback_lines,
     scoring_metadata_current,
+    non_sleeper_projection_warning,
     sleeper_status_caption,
-    unmatched_players_warning,
 )
 from src.vegas_cache import (
     coverage_warnings,
@@ -2293,9 +2293,9 @@ if view == "Player pool":
         )
         st.stop()
     st.caption(sleeper_status_caption(st.session_state.sleeper_summary, pool))
-    unmatched_warning = unmatched_players_warning(st.session_state.sleeper_summary)
-    if unmatched_warning:
-        st.warning(unmatched_warning)
+    projection_warning = non_sleeper_projection_warning(pool, st.session_state.sleeper_summary)
+    if projection_warning:
+        st.warning(projection_warning)
     fallback_line = scoring_fallback_lines(pool)
     if fallback_line:
         st.warning(fallback_line)
@@ -2531,6 +2531,14 @@ if view == "Player pool":
                 help="Why a row used PPR, or which DraftKings input was approximated.",
                 width="large",
             ),
+            "ProjectionSource": st.column_config.TextColumn(
+                "Source",
+                help=(
+                    "Blank when the projection is the weekly Sleeper number. "
+                    "FPPG is the DraftKings salary-file average. "
+                    "None means Sleeper had no number and the salary file had no average."
+                ),
+            ),
             "Projection": st.column_config.NumberColumn(
                 "Projection",
                 format="%.2f",
@@ -2590,6 +2598,12 @@ st.title(title)
 st.caption("Pick a contest preset and export multi-entry lineups from the player pool.")
 export_headers = ",".join(upload_columns_for(contest_format))
 st.caption(f"Export template: `{export_headers}`")
+
+projection_warning = ""
+if pool is not None:
+    projection_warning = non_sleeper_projection_warning(pool, st.session_state.sleeper_summary)
+if projection_warning:
+    st.warning(projection_warning)
 
 generate_col, download_col = st.columns([1.2, 1.6], gap="medium")
 with generate_col:
@@ -2718,9 +2732,6 @@ if pool is None:
     st.info("Open Player pool and upload a DraftKings salary file before generating lineups.")
     st.stop()
 
-optimizer_unmatched = unmatched_players_warning(st.session_state.sleeper_summary)
-if optimizer_unmatched:
-    st.warning(optimizer_unmatched)
 disabled_games = [] if is_showdown else _disabled_game_keys()
 working_pool = generation_pool(pool, showdown=is_showdown).reset_index(drop=True)
 if disabled_games:

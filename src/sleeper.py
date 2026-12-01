@@ -43,6 +43,11 @@ import pandas as pd
 from .dk_scoring import SCORING_VERSION, canon_scoring_position, score_projection
 from .names import normalize_player_name
 from .parser import canon_injury_status, injury_status_for_player, is_inactive_injury
+from .projection_source import (
+    attach_projection_sources,
+    flagged_players,
+    format_projection_warning,
+)
 from .slate_week import (
     ScheduledGame,
     coerce_schedule,
@@ -384,6 +389,51 @@ def _candidate_brief(row: dict) -> str:
     return f"id {player_id} {points_text}"
 
 
+def _other_teams(candidates: list[dict], name: str, position: str, team: str) -> list[str]:
+    """Teams where this name and position exist, excluding the DraftKings team.
+
+    More than one team is not an exact match, so the caller does not pick one
+    and does not use either projection.
+    """
+    found: list[str] = []
+    if not name or position == "DST":
+        return found
+    for candidate in candidates:
+        if candidate.get("name") != name:
+            continue
+        if not _positions_compatible(position, candidate.get("position")):
+            continue
+        club = candidate.get("team")
+        if not club or club == team:
+            continue
+        if club not in found:
+            found.append(club)
+    return found
+
+
+def _exact_other_team(
+    projections: list[dict],
+    depth: list[dict],
+    name: str,
+    position: str,
+    team: str,
+) -> Optional[str]:
+    """One Sleeper team for this name and position, when it is not the DK team.
+
+    The projection feed wins. A feed that names two teams is not exact, and
+    the depth chart is not used to break that tie.
+    """
+    projection_teams = _other_teams(projections, name, position, team)
+    if len(projection_teams) == 1:
+        return projection_teams[0]
+    if projection_teams:
+        return None
+    depth_teams = _other_teams(depth, name, position, team)
+    if len(depth_teams) == 1:
+        return depth_teams[0]
+    return None
+
+
 def _select_candidates(row: pd.Series, projections: list[dict], depth: list[dict]) -> dict:
     team = dk_team(row.get("TeamAbbrev"))
     position = _primary_position(row.get("Position"))
@@ -436,6 +486,15 @@ def _select_candidates(row: pd.Series, projections: list[dict], depth: list[dict
             if candidate.get("name") == name
         ]
         if not proj_hits and not depth_hits:
+            other_team = _exact_other_team(projections, depth, name, position, team)
+            if other_team:
+                # Name and position agree, team does not. Keep the salary-file
+                # average. Do not copy the other team's projection.
+                return {
+                    "status": "unmatched",
+                    "reason": f"{label} is {other_team} on Sleeper and {team} on DraftKings.",
+                    "sleeper_team": other_team,
+                }
             wrong_position = [
                 candidate
                 for candidate in projections
@@ -568,6 +627,7 @@ def match_sleeper_pool(pool: pd.DataFrame, index: object) -> tuple[pd.DataFrame,
     updated["Scoring"] = ""
     updated["ScoringNote"] = ""
     updated["StarterFallback"] = False
+    updated["SleeperTeam"] = ""
 
     identities: dict[tuple, dict] = {}
     for idx, row in updated.iterrows():
@@ -594,6 +654,7 @@ def match_sleeper_pool(pool: pd.DataFrame, index: object) -> tuple[pd.DataFrame,
         updated.at[idx, "InjuryNote"] = note
         updated.at[idx, "PreLock"] = "Q" if injury == "QUESTIONABLE" else ""
         updated.at[idx, "MatchStatus"] = status
+        updated.at[idx, "SleeperTeam"] = str(choice.get("sleeper_team") or "")
         score = choice.get("score") if isinstance(choice.get("score"), dict) else {}
         if status == "projection" and points is not None:
             updated.at[idx, "Projection"] = float(points)
@@ -722,6 +783,7 @@ def match_sleeper_pool(pool: pd.DataFrame, index: object) -> tuple[pd.DataFrame,
             item.get("team"),
             item.get("position"),
         )
+    attach_projection_sources(updated)
     return updated, report
 
 
@@ -1507,6 +1569,24 @@ def scoring_approximation_lines(pool: pd.DataFrame) -> str:
         f"allowed, not a realized tier ({team_list}). "
         "Yards allowed are not a DraftKings category."
     )
+
+
+def non_sleeper_projection_warning(pool: object, summary: object) -> str:
+    """Count and names of players whose projection is not a weekly Sleeper number.
+
+    Empty unless ``summary`` is the match that produced ``pool``. A different
+    slate, a week that was not applied, or a pool without match rows does not
+    reuse names from another run. Captain and flex rows are one player.
+    """
+    if not isinstance(pool, pd.DataFrame) or pool.empty:
+        return ""
+    if "MatchStatus" not in pool.columns:
+        return ""
+    if not isinstance(summary, dict) or not summary.get("matching_ran"):
+        return ""
+    if not session_contract_current(pool, summary):
+        return ""
+    return format_projection_warning(flagged_players(pool))
 
 
 def unmatched_players_warning(summary: Optional[dict]) -> str:
