@@ -8,7 +8,9 @@ that number. A captain row is stored at 1x.
 The week comes from the slate's game dates and a real NFL schedule, then it
 is checked against the projection payload. The Sleeper current-week endpoint
 is not used. A saved copy is reused only for the same slate, season, and
-week, and only inside the maximum age below.
+week, and only inside the maximum age below. A snapshot that scores fewer
+than ``MIN_SKILL_PROJECTION_COVERAGE`` of the slate's skill players is not
+saved and is not reused, including a file written before that check existed.
 
 Cache age
 ---------
@@ -18,7 +20,8 @@ copy that may be used when a refresh fails. Six hours covers a morning
 session that loses the network and rejects yesterday's file, including a
 file from a different slate. Both limits are arguments on the loader
 (``ttl_seconds`` and ``max_cache_age_seconds``). They are not bankroll or
-contest settings.
+contest settings. An incomplete snapshot does not receive the one-hour
+window: the next load fetches again until coverage is healthy.
 
 Retrieval times are when this process received each feed. A projection row's
 ``updated_at`` is the feed's own stamp and is stored separately. Sleeper does
@@ -71,6 +74,10 @@ USER_AGENT = "dfs-lineup-generator (https://github.com/TimAuburn/dfs-lineup-gene
 # Prefer a new download after one hour. Never apply a copy older than six.
 DEFAULT_TTL_SECONDS = 60 * 60
 MAX_CACHE_AGE_SECONDS = 6 * 60 * 60
+# Share of slate skill players that must carry pts_ppr. A healthy Sunday
+# feed is about 85%. Below this the snapshot is incomplete: not applied,
+# not saved, and not reused for the one-hour window.
+MIN_SKILL_PROJECTION_COVERAGE = 0.40
 # Slate identity for a saved index. Name spelling is not part of this contract:
 # match_sleeper_pool runs stored names through normalize_player_name again.
 MATCH_CACHE_VERSION = 1
@@ -965,6 +972,9 @@ def _base_meta(
         "match_schema": MATCH_CACHE_VERSION,
         "fingerprint": "",
         "slate_key": "",
+        "skill_projection_covered": None,
+        "skill_projection_eligible": None,
+        "skill_projection_coverage": None,
     }
 
 
@@ -997,6 +1007,94 @@ def _max_feed_stamp(index: dict) -> Optional[float]:
     if not stamps:
         return None
     return float(max(stamps))
+
+
+def _row_has_ppr(row: dict) -> bool:
+    """True when this indexed row carries a Sleeper PPR total."""
+    return _ppr_points(row.get("stats")) is not None
+
+
+def _skill_identity(name: object, team: object, position: object) -> Optional[tuple[str, str, str]]:
+    """Name, team, and position for a skill player. Defenses are omitted."""
+    identity = _identity(name, team, position)
+    if identity[2] not in {"QB", "RB", "WR", "TE", "K"} or not identity[0] or identity[0] == "dst":
+        return None
+    return identity
+
+
+def skill_projection_coverage(pool: object, projections: object) -> dict:
+    """Share of slate skill players whose indexed row has ``pts_ppr``.
+
+    Defenses are not skill players. Captain and flex rows of one player
+    count once. ``coverage`` is None when the slate has no skill players,
+    and that is not an incomplete feed. ``ok`` is false only when the share
+    is below ``MIN_SKILL_PROJECTION_COVERAGE``.
+    """
+    covered_keys: set[tuple[str, str, str]] = set()
+    rows = projections if isinstance(projections, list) else []
+    for row in rows:
+        if not isinstance(row, dict) or not _row_has_ppr(row):
+            continue
+        identity = _skill_identity(row.get("name"), row.get("team"), row.get("position"))
+        if identity is not None:
+            covered_keys.add(identity)
+
+    eligible_keys: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    if isinstance(pool, pd.DataFrame):
+        for _, slate_row in pool.iterrows():
+            identity = _skill_identity(
+                slate_row.get("Name"),
+                slate_row.get("TeamAbbrev"),
+                slate_row.get("Position"),
+            )
+            if identity is None or identity in seen:
+                continue
+            seen.add(identity)
+            eligible_keys.append(identity)
+
+    eligible = len(eligible_keys)
+    covered = sum(1 for key in eligible_keys if key in covered_keys)
+    if eligible == 0:
+        return {"eligible": 0, "covered": 0, "coverage": None, "ok": True}
+    coverage = covered / eligible
+    return {
+        "eligible": eligible,
+        "covered": covered,
+        "coverage": coverage,
+        "ok": coverage >= MIN_SKILL_PROJECTION_COVERAGE,
+    }
+
+
+def _cached_coverage_ok(payload: object, pool: object) -> bool:
+    """A saved index is reusable only when its pts_ppr coverage is healthy.
+
+    The stored file is measured again. A coverage number written next to it
+    is not trusted, so a low-coverage file from before this check is not
+    given the one-hour window.
+    """
+    if not isinstance(payload, dict):
+        return False
+    report = skill_projection_coverage(pool, _candidate_rows(payload.get("index"), "projections"))
+    return bool(report["ok"])
+
+
+def _store_coverage(target: dict, report: dict) -> None:
+    target["skill_projection_covered"] = report["covered"]
+    target["skill_projection_eligible"] = report["eligible"]
+    target["skill_projection_coverage"] = report["coverage"]
+
+
+def _incomplete_feed_message(report: dict) -> str:
+    covered = int(report["covered"])
+    eligible = int(report["eligible"])
+    percent = int(round(float(report["coverage"] or 0) * 100))
+    minimum = int(round(MIN_SKILL_PROJECTION_COVERAGE * 100))
+    return (
+        f"Sleeper returned a weekly score for {covered} of {eligible} slate skill players "
+        f"({percent}%), below the {minimum}% minimum. "
+        "This snapshot was not applied and was not saved."
+    )
 
 
 def load_sleeper_index(
@@ -1043,6 +1141,7 @@ def load_sleeper_index(
             now_ts=now_ts,
             max_cache_age_seconds=max_cache_age_seconds,
             fingerprint=None,
+            pool=pool,
         )
         if fallback is not None:
             return fallback["index"], _meta_from_cache(
@@ -1057,14 +1156,14 @@ def load_sleeper_index(
             "The NFL schedule could not be fetched, so the slate week was not chosen. "
             "The current NFL week was not used."
         )
-        meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key)
+        meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key, pool)
         return _empty_index(), meta
 
     resolution = resolve_slate_week(slate, schedule)
     if not resolution["ok"]:
         meta["error"] = resolution["error"]
         meta["message"] = resolution["message"]
-        meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key)
+        meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key, pool)
         return _empty_index(), meta
 
     season = str(resolution["season"])
@@ -1079,9 +1178,16 @@ def load_sleeper_index(
     meta["slate_key"] = key
 
     fresh_limit = min(int(ttl_seconds), int(max_cache_age_seconds))
-    fresh = _matching_cache(cached, fingerprint, season, week, season_type, now_ts, fresh_limit)
+    fresh = _matching_cache(
+        cached, fingerprint, season, week, season_type, now_ts, fresh_limit, pool
+    )
     if fresh is not None and not force_refresh:
-        return fresh["index"], _meta_from_cache(fresh, meta, from_cache=True, error=None, now_ts=now_ts)
+        loaded = _meta_from_cache(fresh, meta, from_cache=True, error=None, now_ts=now_ts)
+        _store_coverage(
+            loaded,
+            skill_projection_coverage(pool, _candidate_rows(fresh.get("index"), "projections")),
+        )
+        return fresh["index"], loaded
 
     try:
         records = getter(_projection_url(season, week, season_type))
@@ -1093,9 +1199,55 @@ def load_sleeper_index(
             meta["validation_message"] = validation["message"]
             meta["dates_confirmed"] = validation.get("dates_confirmed")
             meta["retrieved_at"]["projections"] = projections_retrieved
-            meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key)
+            meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key, pool)
             return _empty_index(), meta
         projections = index_projections(records)
+        coverage = skill_projection_coverage(pool, projections.get("projections"))
+        _store_coverage(meta, coverage)
+        if not coverage["ok"]:
+            meta["error"] = "projection_feed_incomplete"
+            meta["message"] = (
+                f"{_incomplete_feed_message(coverage)} DraftKings averages were kept."
+            )
+            meta["validation_message"] = _incomplete_feed_message(coverage)
+            meta["dates_confirmed"] = validation.get("dates_confirmed")
+            meta["retrieved_at"]["projections"] = projections_retrieved
+            fallback = _matching_cache(
+                cached,
+                fingerprint,
+                season,
+                week,
+                season_type,
+                now_ts,
+                max_cache_age_seconds,
+                pool,
+            )
+            if fallback is not None:
+                loaded = _meta_from_cache(
+                    fallback,
+                    meta,
+                    from_cache=True,
+                    error="projection_feed_incomplete",
+                    now_ts=now_ts,
+                )
+                saved_at = _fmt_ts((loaded.get("retrieved_at") or {}).get("projections"))
+                loaded["message"] = (
+                    f"{_incomplete_feed_message(coverage)} "
+                    f"The saved copy retrieved at {saved_at} was used instead. "
+                    f"Its age is {_age_phrase(loaded.get('cache_age_seconds'))}, under the "
+                    f"{_limit_phrase(loaded['max_cache_age_seconds'])} maximum."
+                )
+                _store_coverage(
+                    loaded,
+                    skill_projection_coverage(
+                        pool, _candidate_rows(fallback.get("index"), "projections")
+                    ),
+                )
+                return fallback["index"], loaded
+            meta["rejected_cache"] = _rejected_cache(
+                cached, now_ts, max_cache_age_seconds, key, pool
+            )
+            return _empty_index(), meta
         depth: dict = {"projections": [], "depth": []}
         players_retrieved = None
         players_error = None
@@ -1126,6 +1278,9 @@ def load_sleeper_index(
             "players": len(index["projections"]),
             "has_depth": bool(index["depth"]),
             "players_error": players_error,
+            "skill_projection_covered": meta.get("skill_projection_covered"),
+            "skill_projection_eligible": meta.get("skill_projection_eligible"),
+            "skill_projection_coverage": meta.get("skill_projection_coverage"),
         }
         _write_cache(cache_path, index, cache_meta)
         loaded = _meta_from_cache(
@@ -1147,15 +1302,21 @@ def load_sleeper_index(
             season_type,
             now_ts,
             max_cache_age_seconds,
+            pool,
         )
         if usable is not None:
-            return usable["index"], _meta_from_cache(
+            loaded = _meta_from_cache(
                 usable,
                 meta,
                 from_cache=True,
                 error=f"fetch_failed:{type(exc).__name__}",
                 now_ts=now_ts,
             )
+            _store_coverage(
+                loaded,
+                skill_projection_coverage(pool, _candidate_rows(usable.get("index"), "projections")),
+            )
+            return usable["index"], loaded
         if cached is not None and cached.get("slate_key") == key:
             age = _cache_age_seconds(cached, now_ts)
             if age is not None and age > max_cache_age_seconds:
@@ -1165,7 +1326,7 @@ def load_sleeper_index(
                     f"{_limit_phrase(max_cache_age_seconds)} maximum, and was not used. "
                     "No fresh retrieval time was assigned."
                 )
-                meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key)
+                meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key, pool)
                 return _empty_index(), meta
         if cached is not None and cached.get("slate_key") != key:
             meta["error"] = "wrong_week_cache"
@@ -1173,7 +1334,7 @@ def load_sleeper_index(
                 "A saved Sleeper copy is for a different slate, season, or week and was not used. "
                 f"The refresh failed ({type(exc).__name__}). The current NFL week was not used."
             )
-            meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key)
+            meta["rejected_cache"] = _rejected_cache(cached, now_ts, max_cache_age_seconds, key, pool)
             return _empty_index(), meta
         meta["error"] = f"fetch_failed:{type(exc).__name__}"
         meta["message"] = (
@@ -1183,16 +1344,26 @@ def load_sleeper_index(
         return _empty_index(), meta
 
 
-def _matching_cache(payload, fingerprint, season, week, season_type, now_ts, limit) -> Optional[dict]:
+def _matching_cache(payload, fingerprint, season, week, season_type, now_ts, limit, pool=None) -> Optional[dict]:
     if payload is None or not _cache_matches(payload, fingerprint, season, week, season_type):
         return None
     age = _cache_age_seconds(payload, now_ts)
     if age is None or age > limit:
         return None
+    if not _cached_coverage_ok(payload, pool):
+        return None
     return payload
 
 
-def _fallback_cache(payload, *, slate_key_value: str, now_ts: float, max_cache_age_seconds: int, fingerprint) -> Optional[dict]:
+def _fallback_cache(
+    payload,
+    *,
+    slate_key_value: str,
+    now_ts: float,
+    max_cache_age_seconds: int,
+    fingerprint,
+    pool=None,
+) -> Optional[dict]:
     if payload is None or not payload.get("validated"):
         return None
     if payload.get("slate_key") != slate_key_value or not slate_key_value:
@@ -1202,15 +1373,26 @@ def _fallback_cache(payload, *, slate_key_value: str, now_ts: float, max_cache_a
     age = _cache_age_seconds(payload, now_ts)
     if age is None or age > max_cache_age_seconds:
         return None
+    if not _cached_coverage_ok(payload, pool):
+        return None
     return payload
 
 
-def _rejected_cache(payload, now_ts: float, max_cache_age_seconds: int, slate_key_value: str) -> Optional[dict]:
+def _rejected_cache(
+    payload,
+    now_ts: float,
+    max_cache_age_seconds: int,
+    slate_key_value: str,
+    pool=None,
+) -> Optional[dict]:
     if not isinstance(payload, dict):
         return None
     age = _cache_age_seconds(payload, now_ts)
     reason = "different_slate"
-    if payload.get("slate_key") == slate_key_value and age is not None and age > max_cache_age_seconds:
+    same_slate = payload.get("slate_key") == slate_key_value and bool(slate_key_value)
+    if same_slate and not _cached_coverage_ok(payload, pool):
+        reason = "incomplete_coverage"
+    elif same_slate and age is not None and age > max_cache_age_seconds:
         reason = "stale_cache"
     elif payload.get("match_schema") != MATCH_CACHE_VERSION:
         reason = "obsolete_cache"
@@ -1577,6 +1759,8 @@ def non_sleeper_projection_warning(pool: object, summary: object) -> str:
     Empty unless ``summary`` is the match that produced ``pool``. A different
     slate, a week that was not applied, or a pool without match rows does not
     reuse names from another run. Captain and flex rows are one player.
+    OUT, IR, and Doubtful players are listed apart from the main count.
+    Questionable players and starters lead that count.
     """
     if not isinstance(pool, pd.DataFrame) or pool.empty:
         return ""
