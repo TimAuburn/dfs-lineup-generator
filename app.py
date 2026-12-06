@@ -124,6 +124,7 @@ from src.slate_games import (
     game_key,
     games_table_frame,
     generation_blockers,
+    generation_pool_for_games,
     matchups_from_pool,
     odds_fetched_at,
     odds_source_caption,
@@ -139,7 +140,6 @@ from src.player_pool import (
     collapse_for_editor,
     filter_editor_frame,
     game_choices,
-    generation_pool,
     locked_player_ids,
     position_choices,
     person_key,
@@ -473,7 +473,7 @@ def _prepare_dk_upload(lineups, contest_format: ContestFormat, is_showdown: bool
     """
     pool = st.session_state.get("player_pool")
     salary_pool = pool if isinstance(pool, pd.DataFrame) else None
-    disabled = [] if is_showdown else _disabled_game_keys()
+    disabled = _disabled_game_keys()
     key = upload_check_key(
         lineups,
         salary_pool,
@@ -511,9 +511,7 @@ def _prepare_dk_upload(lineups, contest_format: ContestFormat, is_showdown: bool
 
 
 def _disabled_game_keys() -> List[str]:
-    """Classic games turned off for the loaded slate. Showdown never filters."""
-    if ContestFormat(st.session_state.get("contest_format")) is ContestFormat.SHOWDOWN:
-        return []
+    """Games turned off for the loaded slate. Defenses from those games stay in."""
     pool = st.session_state.get("player_pool")
     if not isinstance(pool, pd.DataFrame):
         return []
@@ -553,17 +551,13 @@ def _load_kickoff_forecasts(matchups, slate_key: str):
 
 
 def _render_slate_games(pool: pd.DataFrame, lines: dict, *, showdown: bool) -> None:
-    """Games, odds, kickoff weather, and Classic on/off toggles."""
+    """Games, odds, kickoff weather, and on/off toggles."""
     matchups = matchups_from_pool(pool)
     if not matchups:
         return
     signature = str(st.session_state.get("pool_signature") or "slate")
     store = st.session_state.get("disabled_games_by_slate") or {}
-    disabled = (
-        []
-        if showdown
-        else disabled_for_slate(store, signature, [game.key for game in matchups])
-    )
+    disabled = disabled_for_slate(store, signature, [game.key for game in matchups])
     forecasts = _load_kickoff_forecasts(matchups, signature)
     labels = {item.game: weather_label(item) for item in forecasts}
     frame = games_table_frame(
@@ -583,10 +577,6 @@ def _render_slate_games(pool: pd.DataFrame, lines: dict, *, showdown: bool) -> N
         "A retractable roof shows the hourly forecast and is marked retractable. "
         "A missing total, spread, or forecast stays missing and does not block lineups."
     )
-    if showdown:
-        st.caption("Showdown is one game, so there is no on/off toggle.")
-        st.dataframe(frame, hide_index=True, width="stretch")
-        return
     edited = st.data_editor(
         frame,
         hide_index=True,
@@ -598,7 +588,7 @@ def _render_slate_games(pool: pd.DataFrame, lines: dict, *, showdown: bool) -> N
             "On": st.column_config.CheckboxColumn(
                 "On",
                 default=True,
-                help="Off removes every player in this game, including the defense, from generation.",
+                help="Off removes every player in this game except the defenses.",
             ),
             "Matchup": st.column_config.TextColumn("Matchup"),
             "Kickoff": st.column_config.TextColumn("Kickoff"),
@@ -2347,10 +2337,14 @@ if view == "Player pool":
             "One row per player, priced at the flex salary. "
             "Uncheck Include to drop both the captain and flex rows. "
             "Uncheck Captain to keep the player at flex only. "
-            "Set Captain % to the share of lineups where this player is the captain."
+            "Set Captain % to the share of lineups where this player is the captain. "
+            "Defenses from an unchecked game stay in."
         )
     else:
-        st.caption("Uncheck Include to leave a player out of lineups.")
+        st.caption(
+            "Uncheck Include to leave a player out of lineups. "
+            "Defenses from an unchecked game stay in."
+        )
     if "Sleeper" not in pool.columns:
         pool = pool.copy()
         pool["Sleeper"] = pd.Series(pd.NA, index=pool.index, dtype="Float64")
@@ -2362,6 +2356,12 @@ if view == "Player pool":
         )
     automatic = projections_for_solve(automatic_pool, vegas_lines, weather_by_home)
     shown = projections_for_solve(pool, vegas_lines, weather_by_home)
+    # The table and the game filter show the same players the optimizer receives
+    # from an unchecked game: defenses stay, every other position is left out.
+    # Include and Lock on the stored pool are not rewritten.
+    off_games = _disabled_game_keys()
+    automatic = pool_without_games(automatic, off_games, showdown=is_showdown)
+    shown = pool_without_games(shown, off_games, showdown=is_showdown)
     computed = collapse_for_editor(automatic, showdown=is_showdown)
     editor_frame = collapse_for_editor(shown, showdown=is_showdown)
     pool_signature = str(st.session_state.get("pool_signature") or "pool")
@@ -2732,10 +2732,10 @@ if pool is None:
     st.info("Open Player pool and upload a DraftKings salary file before generating lineups.")
     st.stop()
 
-disabled_games = [] if is_showdown else _disabled_game_keys()
-working_pool = generation_pool(pool, showdown=is_showdown).reset_index(drop=True)
-if disabled_games:
-    working_pool = pool_without_games(working_pool, disabled_games).reset_index(drop=True)
+disabled_games = _disabled_game_keys()
+working_pool = generation_pool_for_games(
+    pool, disabled_games, showdown=is_showdown
+).reset_index(drop=True)
 locked_ids = locked_player_ids(working_pool, showdown=is_showdown)
 
 if generate:

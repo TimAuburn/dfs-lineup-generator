@@ -17,12 +17,14 @@ import pandas as pd
 from .lineup_rules import ConstructionSettings, active_game_shortfall, normalize_spreads
 from .optimizer import games_from_pool
 from .player_pool import game_label, generation_pool, person_key
+from .portfolio import position_tokens
 from .vegas_cache import CACHE_PATH as VEGAS_CACHE_PATH
 from .vegas_cache import cache_status
 
 ODDS_SOURCE = "The Odds API"
 MISSING = "missing"
 EASTERN = ZoneInfo("America/New_York")
+DEFENSE_POSITIONS = frozenset({"DST", "DEF"})
 
 _KICKOFF_ZONES = {
     "ET": "America/New_York",
@@ -38,6 +40,11 @@ _KICKOFF_ZONES = {
     "PST": "America/Los_Angeles",
     "PDT": "America/Los_Angeles",
 }
+
+
+def is_defense_position(value: object) -> bool:
+    """True when a salary cell is a team defense. Captain and flex are not positions."""
+    return bool(position_tokens(value) & DEFENSE_POSITIONS)
 
 
 def game_key(value: object) -> str:
@@ -319,24 +326,25 @@ def games_table_frame(
     A missing total stays the text ``missing`` and sorts last. Equal totals
     break by kickoff (earlier first), then by matchup. Totals and spreads
     are text so a gap is not a number. ``On`` travels with the matchup.
+    Classic and Showdown both carry the checkbox. ``showdown`` stays so
+    callers can name the slate; it does not hide the column.
     """
+    del showdown
     off = {game_key(item) for item in (disabled or [])}
     labels = weather or {}
     rows = []
     for game in order_matchups_by_total(matchups, lines):
-        row = {
-            "Matchup": game.matchup,
-            "Kickoff": game.kickoff,
-            "Total": display_total(lines, game.away, game.home),
-            "Spread": display_spread(lines, game.away, game.home),
-            "Weather": labels.get(game.key) or "Forecast unavailable",
-        }
-        if not showdown:
-            row = {"On": game.key not in off, **row}
-        rows.append(row)
-    columns = ["Matchup", "Kickoff", "Total", "Spread", "Weather"]
-    if not showdown:
-        columns = ["On", *columns]
+        rows.append(
+            {
+                "On": game.key not in off,
+                "Matchup": game.matchup,
+                "Kickoff": game.kickoff,
+                "Total": display_total(lines, game.away, game.home),
+                "Spread": display_spread(lines, game.away, game.home),
+                "Weather": labels.get(game.key) or "Forecast unavailable",
+            }
+        )
+    columns = ["On", "Matchup", "Kickoff", "Total", "Spread", "Weather"]
     return pd.DataFrame(rows, columns=columns)
 
 
@@ -382,18 +390,29 @@ def pool_without_games(
     *,
     showdown: bool = False,
 ) -> pd.DataFrame:
-    """Drop every player, including DST, from games that are off.
+    """Drop non-defenses from games that are off. Defenses stay.
 
-    Showdown is one game and is returned unchanged. An empty off-list returns
-    the same frame. Projections are not edited.
+    An empty off-list, or a pool with nothing to drop, returns the same frame.
+    Showdown keeps both the captain and flex rows of a defense. Projections
+    are not edited. ``showdown`` does not change the rule.
     """
-    if showdown or pool is None or pool.empty:
+    del showdown
+    if pool is None or pool.empty:
         return pool
     off = {game_key(item) for item in disabled if game_key(item)}
     if not off or "Game Info" not in pool.columns:
         return pool
     labels = pool["Game Info"].map(game_label)
-    return pool.loc[~labels.isin(off)].copy()
+    in_off_game = labels.isin(off)
+    if "Position" not in pool.columns:
+        if not bool(in_off_game.any()):
+            return pool
+        return pool.loc[~in_off_game].copy()
+    defense = pool["Position"].map(is_defense_position)
+    drop = in_off_game & ~defense
+    if not bool(drop.any()):
+        return pool
+    return pool.loc[~drop].copy()
 
 
 def generation_pool_for_games(
@@ -402,11 +421,9 @@ def generation_pool_for_games(
     *,
     showdown: bool,
 ) -> pd.DataFrame:
-    """Included players, then the Classic game filter."""
+    """Included players, then drop non-defenses from games that are off."""
     eligible = generation_pool(pool, showdown=showdown)
-    if showdown:
-        return eligible
-    return pool_without_games(eligible, disabled)
+    return pool_without_games(eligible, disabled, showdown=showdown)
 
 
 def _as_bool(value: object, *, default: bool) -> bool:
@@ -454,7 +471,8 @@ def off_game_blocks(
     """Name locked, pinned, and min-exposure players who sit in a game that is off.
 
     Included players only. A player already removed with Include stays removed
-    and is not named again. Min exposure uses the same percent the sidebar
+    and is not named again. A defense stays eligible, so it is not named.
+    Min exposure uses the same percent the sidebar
     sends: a number above 0 marks every included player as a target.
     """
     off = {game_key(item) for item in disabled if game_key(item)}
@@ -464,7 +482,7 @@ def off_game_blocks(
     people: dict[tuple[str, str], dict] = {}
     for _, row in pool.iterrows():
         game = game_label(row.get("Game Info"))
-        if game not in off:
+        if game not in off or is_defense_position(row.get("Position")):
             continue
         key = person_key(row.get("Name"), row.get("TeamAbbrev"), row.get("Position"))
         if not key[0]:
@@ -534,9 +552,13 @@ def generation_blockers(
     min_exposure_pct: Optional[float] = None,
     settings: Optional[ConstructionSettings] = None,
 ) -> tuple[str, ...]:
-    """Pre-solve messages for Classic games that are off. Showdown has none."""
-    if showdown:
-        return ()
+    """Pre-solve messages for games that are off.
+
+    A defense stays in the pool, so a lock or a pin on that defense does not
+    block. A locked, pinned, or min-exposure player at any other position
+    still does. Classic construction limits use the games still represented
+    in the filtered pool, including a game that only has a defense left.
+    """
     off = {game_key(item) for item in disabled if game_key(item)}
     slate = {game.key for game in matchups_from_pool(pool)}
     removed = off & slate
@@ -545,8 +567,8 @@ def generation_blockers(
     messages = list(
         off_game_blocks(pool, removed, min_exposure_pct=min_exposure_pct)
     )
-    filtered = generation_pool_for_games(pool, removed, showdown=False)
-    if settings is not None:
+    filtered = generation_pool_for_games(pool, removed, showdown=showdown)
+    if settings is not None and not showdown:
         messages.extend(active_game_shortfall(len(games_from_pool(filtered)), settings))
     if not messages and (filtered is None or filtered.empty):
         messages.append(

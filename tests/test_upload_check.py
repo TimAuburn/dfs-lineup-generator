@@ -274,6 +274,26 @@ def test_toggled_off_game_blocks_only_players_in_that_game():
     assert showdown_check.blocked is True
     assert all("which is off" in reason for reason in _blocks(showdown_check))
 
+    dst_flex = SHOWDOWN_IDS.copy()
+    dst_flex[1] = "96002"  # Chiefs FLEX, same off game
+    dst_reasons = _blocks(
+        _check(
+            _showdown(showdown, dst_flex),
+            showdown,
+            contest_format=ContestFormat.SHOWDOWN,
+            disabled_games=["KC@BUF"],
+        )
+    )
+    assert not any("Chiefs" in reason and "which is off" in reason for reason in dst_reasons)
+    assert any("which is off" in reason for reason in dst_reasons)
+
+    classic = parse_dk_csv(MOCK_CLASSIC)
+    classic.loc[classic["ID"].eq("3001"), "Salary"] = 4000
+    defense_lineup = ["1003", "2001", "2003", "3012", "3001", "3013", "4004", "2002", "5001"]
+    allowed = _check(_classic(classic, defense_lineup), classic, disabled_games=["KC@BUF"])
+    assert allowed.blocked is False
+    assert not any("which is off" in reason or "Bills" in reason for reason in _blocks(allowed))
+
 
 def test_kickoff_uses_the_injected_clock_and_eastern_zone():
     pool = parse_dk_csv(MOCK_CLASSIC)
