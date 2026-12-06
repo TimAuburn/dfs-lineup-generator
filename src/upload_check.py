@@ -28,7 +28,7 @@ from .parser import canon_injury_status, is_inactive_injury
 from .player_pool import game_label
 from .portfolio import person_key, position_tokens
 from .presets import ContestFormat
-from .slate_games import EASTERN, game_key, kickoff_datetime, kickoff_text
+from .slate_games import EASTERN, game_key, is_defense_position, kickoff_datetime, kickoff_text
 
 # First match wins. Parsed pools always carry Injury. The other names are the
 # DraftKings headers the parser aliases, so a frame that skipped parsing still
@@ -384,7 +384,15 @@ def _check_lineup(
         if status_field is not None:
             blocks.extend(_status_blocks(pool_row.get(status_field), label))
             warnings.extend(_status_warnings(pool_row.get(status_field), label))
-        blocks.extend(_game_blocks(pool_row.get("Game Info"), label, off, clock))
+        blocks.extend(
+            _game_blocks(
+                pool_row.get("Game Info"),
+                label,
+                off,
+                clock,
+                defense=is_defense_position(pool_row.get("Position")),
+            )
+        )
         warnings.extend(_game_warnings(pool_row.get("Game Info"), label))
 
     if salary_complete and salaries and sum(salaries) > cap:
@@ -477,10 +485,17 @@ def _status_warnings(raw: object, label: str) -> list[str]:
     return [f"{label} is Questionable."]
 
 
-def _game_blocks(raw: object, label: str, off: set[str], clock: datetime) -> list[str]:
+def _game_blocks(
+    raw: object,
+    label: str,
+    off: set[str],
+    clock: datetime,
+    *,
+    defense: bool = False,
+) -> list[str]:
     reasons: list[str] = []
     key = game_key(game_label(raw))
-    if key and key in off:
+    if key and key in off and not defense:
         reasons.append(f"{label} is in {key}, which is off.")
     if _already_started(raw):
         where = key or "this game"

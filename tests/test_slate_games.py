@@ -169,24 +169,41 @@ def test_missing_total_or_spread_is_missing_and_not_zero():
     assert MISSING not in {"0", "0.0"}
 
 
-def test_off_game_is_absent_from_lineups_and_the_upload():
+def test_off_game_drops_skill_players_and_keeps_the_defense():
+    """An unchecked game removes every non-defense and leaves the DST rows.
+
+    Confirmed before the change: pool_without_games dropped Bills DST 5001
+    with the rest of KC@BUF, and the cash upload contained none of those ids.
+    """
     pool = parse_dk_csv(MOCK_CSV)
     off = "KC@BUF"
-    off_ids = set(pool.loc[pool["Game Info"].map(game_label).eq(off), "ID"].astype(str))
-    assert "5001" in off_ids  # Bills DST
+    labels = pool["Game Info"].map(game_label)
+    off_rows = pool.loc[labels.eq(off)]
+    dst_ids = set(off_rows.loc[off_rows["Position"].eq("DST"), "ID"].astype(str))
+    other_ids = set(off_rows.loc[~off_rows["Position"].eq("DST"), "ID"].astype(str))
+    assert dst_ids == {"5001"}
+    assert "1001" in other_ids
     filtered = pool_without_games(pool, [off])
-    assert off_ids.isdisjoint(set(filtered["ID"].astype(str)))
-    kept = pool.loc[~pool["Game Info"].map(game_label).eq(off), "Projection"]
-    assert list(filtered["Projection"]) == list(kept)
+    kept_ids = set(filtered["ID"].astype(str))
+    assert dst_ids <= kept_ids
+    assert other_ids.isdisjoint(kept_ids)
+    source = parse_dk_csv(MOCK_CSV).set_index(
+        parse_dk_csv(MOCK_CSV)["ID"].astype(str), drop=False
+    )
+    assert list(filtered["Projection"]) == [
+        source.loc[player_id, "Projection"] for player_id in filtered["ID"].astype(str)
+    ]
     assert list(pool["Projection"]) == list(parse_dk_csv(MOCK_CSV)["Projection"])
+    checked = set(pool.loc[labels.eq("PHI@DAL"), "ID"].astype(str))
+    assert checked <= kept_ids
     _optimizer, lineups = _classic(filtered, ContestPreset.CLASSIC_CASH)
     used = {player_id for lineup in _ids(lineups) for player_id in lineup}
-    assert off_ids.isdisjoint(used)
+    assert other_ids.isdisjoint(used)
     upload = lineups_to_dk_upload_csv(lineups)
     header, *body = upload.splitlines()
     assert header.split(",") == CLASSIC_UPLOAD_COLUMNS
     assert lineups_to_dk_upload_csv([]).splitlines()[0].split(",") == CLASSIC_UPLOAD_COLUMNS
-    for player_id in off_ids:
+    for player_id in other_ids:
         assert player_id not in upload
         assert f"({player_id})" not in "\n".join(body)
 
@@ -229,6 +246,13 @@ def test_locked_and_min_exposure_players_in_an_off_game_block():
     )
     assert "Patrick Mahomes (KC)" in blockers[0]
 
+    # A locked defense stays eligible, so it is not named and is not a blocker.
+    defense = pd.DataFrame(
+        [_player("Bills", "BUF", "5001", game, Lock=True, position="DST")]
+    )
+    assert off_game_blocks(defense, ["KC@BUF"]) == ()
+    assert generation_blockers(defense, ["KC@BUF"], showdown=False) == ()
+
 
 def test_all_games_on_matches_main_seed_42():
     classic = parse_dk_csv(MOCK_CSV)
@@ -240,8 +264,8 @@ def test_all_games_on_matches_main_seed_42():
     assert _ids(cash_via) == [MAIN_CASH_IDS]
 
     showdown = parse_dk_csv(MOCK_SHOWDOWN)
-    assert pool_without_games(showdown, ["KC@BUF"], showdown=True) is showdown
-    assert generation_blockers(showdown, ["KC@BUF"], showdown=True) == ()
+    assert pool_without_games(showdown, [], showdown=True) is showdown
+    assert generation_blockers(showdown, [], showdown=True) == ()
     optimizer = NFLShowdownOptimizer()
     optimizer.load_from_dataframe(showdown)
     apply_preset(optimizer, ContestPreset.SHOWDOWN_CASH, jitter_seed=42)
@@ -265,26 +289,54 @@ def test_too_few_games_for_a_mini_stack_is_named_before_the_solve():
     assert active_game_shortfall(2, settings) == ()
     assert active_game_shortfall(1, ConstructionSettings()) == ()
 
-    pool = parse_dk_csv(MOCK_CSV)
-    games = games_from_pool(pool)
-    kept = games[:1]
-    disabled = games[1:]
+    # A second game with no defense is fully removed, so the shortfall is named.
+    only_offense = pd.DataFrame(
+        [
+            _player("Patrick Mahomes", "KC", "1", "KC@BUF 09/10/2025 08:20PM ET", position="QB"),
+            _player("A.J. Brown", "PHI", "2", "PHI@DAL 09/10/2025 04:25PM ET", position="WR"),
+        ]
+    )
     blockers = generation_blockers(
-        pool,
-        disabled,
+        only_offense,
+        ["PHI@DAL"],
         showdown=False,
         settings=settings,
     )
     assert any("mini-stack needs a game other than the primary one" in item for item in blockers)
+    # A defense left behind keeps that game in the pool the optimizer receives.
+    with_dst = pd.concat(
+        [
+            only_offense,
+            pd.DataFrame(
+                [_player("Eagles", "PHI", "3", "PHI@DAL 09/10/2025 04:25PM ET", position="DST")]
+            ),
+        ],
+        ignore_index=True,
+    )
+    assert "PHI@DAL" in games_from_pool(pool_without_games(with_dst, ["PHI@DAL"]))
+    quiet = generation_blockers(with_dst, ["PHI@DAL"], showdown=False, settings=settings)
+    assert not any("mini-stack needs a game other than the primary one" in item for item in quiet)
     # A one-game slate with nothing turned off keeps the old path.
-    only = pool.loc[pool["Game Info"].map(game_label).eq(kept[0])].copy()
+    only = only_offense.loc[only_offense["ID"].eq("1")].copy()
     assert generation_blockers(only, [], showdown=False, settings=settings) == ()
 
 
 def test_team_stack_limit_counts_only_games_left_on():
+    """Stack exposure still follows the game count of the pool the solver receives.
+
+    Turning a game off no longer drops it when a defense remains, so this mock
+    cannot reach the 4-game exposure. The formula itself is unchanged: 4 games
+    is 0.30 and 6 games is 0.40.
+    """
+    from src.optimizer import stack_exposure_for_slate
+
+    assert stack_exposure_for_slate(4, True) == pytest.approx(0.30)
+    assert stack_exposure_for_slate(6, True) == pytest.approx(0.40)
     pool = parse_dk_csv(MOCK_CSV)
     games = games_from_pool(pool)
-    filtered = pool_without_games(pool, games[4:])
+    filtered = pool_without_games(pool, games)
+    remaining = games_from_pool(filtered)
+    assert remaining == ["KC@BUF", "PHI@DAL", "BAL@CIN", "SF@SEA", "LAC@DEN", "MIN@CHI"]
     optimizer = NFLClassicOptimizer()
     optimizer.load_from_dataframe(filtered)
     apply_preset(optimizer, ContestPreset.CLASSIC_LARGE_GPP, jitter_seed=42)
@@ -293,8 +345,8 @@ def test_team_stack_limit_counts_only_games_left_on():
         optimizer.generate_lineups()
     except Exception:
         pass
-    assert optimizer.last_game_count == 4
-    assert optimizer.last_stack_exposure == pytest.approx(0.30)
+    assert optimizer.last_game_count == 6
+    assert optimizer.last_stack_exposure == pytest.approx(0.40)
     full = NFLClassicOptimizer()
     full.load_from_dataframe(pool)
     apply_preset(full, ContestPreset.CLASSIC_LARGE_GPP, jitter_seed=42)
@@ -466,13 +518,13 @@ def _sleeper_summary(pool: pd.DataFrame) -> dict:
     }
 
 
-def _load_games_page(at, lines: dict) -> None:
+def _load_games_page(at, lines: dict, pool: pd.DataFrame | None = None) -> None:
     import json
 
     from src.data_loader import lines_to_frame
     from src.vegas_cache import CACHE_SCHEMA_VERSION
 
-    pool = _stamp_pool(_slate_pool())
+    pool = _stamp_pool(_slate_pool() if pool is None else pool)
     empty = json.dumps({}, sort_keys=True, default=str)
     at.session_state["app_view"] = "Player pool"
     at.session_state["contest_format"] = "classic"
@@ -572,7 +624,10 @@ def test_game_toggle_stays_on_the_sorted_game_across_reruns(monkeypatch):
     assert at.session_state["disabled_games_by_slate"]["total-order"] == ["KC@BUF"]
     assert at.session_state[first_key]["edited_rows"][0]["On"] is False
     pills = next(item for item in at.pills if item.label == "Game")
-    assert list(pills.options)[:2] == ["TB@ATL", "KC@BUF"]
+    assert list(pills.options)[0] == "TB@ATL"
+    assert list(pills.options)[1] == "PHI@DAL"
+    # KC@BUF has no defense in this fixture, so the player filter drops it.
+    assert "KC@BUF" not in list(pills.options)
 
     at.run(timeout=120)
     assert not at.exception, at.exception
@@ -582,7 +637,8 @@ def test_game_toggle_stays_on_the_sorted_game_across_reruns(monkeypatch):
     assert at.session_state["disabled_games_by_slate"]["total-order"] == ["KC@BUF"]
 
 
-def test_spreads_for_a_filtered_pool_omit_the_off_game():
+def test_spreads_follow_teams_still_in_the_filtered_pool():
+    """A team with a defense left keeps its spread. A team with nobody left does not."""
     lines = {
         "KC": {"total": 47.5, "spread": -3.5},
         "BUF": {"total": 47.5, "spread": 3.5},
@@ -592,7 +648,244 @@ def test_spreads_for_a_filtered_pool_omit_the_off_game():
     pool = parse_dk_csv(MOCK_CSV)
     filtered = pool_without_games(pool, ["KC@BUF"])
     spreads = spreads_for_pool(lines, filtered)
+    # The salary file has a Bills defense and no Chiefs defense.
     assert "KC" not in spreads
-    assert "BUF" not in spreads
+    assert spreads["BUF"] == pytest.approx(3.5)
     assert spreads["PHI"] == pytest.approx(-7.0)
     assert spreads["DAL"] == pytest.approx(7.0)
+    both = pd.concat(
+        [
+            pool,
+            pool.loc[pool["ID"].eq("5001")].assign(
+                ID="5007",
+                Name="Chiefs",
+                TeamAbbrev="KC",
+            ),
+        ],
+        ignore_index=True,
+    )
+    both_spreads = spreads_for_pool(lines, pool_without_games(both, ["KC@BUF"]))
+    assert both_spreads["KC"] == pytest.approx(-3.5)
+    assert both_spreads["BUF"] == pytest.approx(3.5)
+
+
+def test_unchecked_game_keeps_both_defenses_and_a_checked_game_is_unchanged():
+    game = "KC@BUF 09/10/2025 08:20PM ET"
+    other = "PHI@DAL 09/10/2025 04:25PM ET"
+    pool = pd.DataFrame(
+        [
+            _player("Patrick Mahomes", "KC", "1001", game, position="QB"),
+            _player("Xavier Worthy", "KC", "3009", game, position="WR"),
+            _player("Chiefs", "KC", "5007", game, position="DST"),
+            _player("Bills", "BUF", "5001", game, position="DST"),
+            _player("A.J. Brown", "PHI", "3005", other, position="WR"),
+            _player("Eagles", "PHI", "5002", other, position="DST"),
+        ]
+    )
+    assert pool_without_games(pool, []) is pool
+    filtered = pool_without_games(pool, ["KC @ BUF"])
+    assert list(filtered["ID"]) == ["5007", "5001", "3005", "5002"]
+    checked = pool_without_games(pool, ["PHI@DAL"])
+    assert list(checked["ID"]) == ["1001", "3009", "5007", "5001", "5002"]
+
+
+def test_excluded_defense_in_an_off_game_stays_out():
+    game = "KC@BUF 09/10/2025 08:20PM ET"
+    pool = pd.DataFrame(
+        [
+            _player("Patrick Mahomes", "KC", "1001", game, position="QB"),
+            _player("Bills", "BUF", "5001", game, position="DST", Include=False),
+            _player("Chiefs", "KC", "5007", game, position="DST", Include=True),
+        ]
+    )
+    filtered = generation_pool_for_games(pool, ["KC@BUF"], showdown=False)
+    assert list(filtered["ID"]) == ["5007"]
+    from src.player_pool import locked_player_ids
+
+    locked = pool.copy()
+    locked.loc[locked["ID"].eq("1001"), "Lock"] = True
+    locked.loc[locked["ID"].eq("1001"), "Include"] = True
+    assert locked_player_ids(
+        generation_pool_for_games(locked, ["KC@BUF"], showdown=False),
+        showdown=False,
+    ) == []
+    kept = generation_pool_for_games(locked, ["KC@BUF"], showdown=False)
+    kept.loc[kept["ID"].eq("5007"), "Lock"] = True
+    assert locked_player_ids(kept, showdown=False) == ["5007"]
+
+
+def test_optimizer_can_roster_an_off_game_defense_and_not_its_offense():
+    pool = parse_dk_csv(MOCK_CSV)
+    chiefs = pool.loc[pool["ID"].eq("5001")].copy()
+    chiefs["ID"] = "5007"
+    chiefs["Name"] = "Chiefs"
+    chiefs["Name + ID"] = "Chiefs (5007)"
+    chiefs["TeamAbbrev"] = "KC"
+    chiefs["Projection"] = 30.0
+    pool = pd.concat([pool, chiefs], ignore_index=True)
+    pool.loc[pool["ID"].eq("5001"), "Projection"] = 35.0
+    off = "KC@BUF"
+    labels = pool["Game Info"].map(game_label)
+    offense = set(
+        pool.loc[labels.eq(off) & ~pool["Position"].eq("DST"), "ID"].astype(str)
+    )
+    filtered = generation_pool_for_games(pool, [off], showdown=False)
+    ids = set(filtered["ID"].astype(str))
+    assert {"5001", "5007"} <= ids
+    assert offense.isdisjoint(ids)
+    _optimizer, lineups = _classic(filtered, ContestPreset.CLASSIC_CASH)
+    used = {player_id for lineup in _ids(lineups) for player_id in lineup}
+    assert used & {"5001", "5007"}
+    assert offense.isdisjoint(used)
+
+
+def _showdown_row(pos, name, pid, slot, team, salary, fppg, game) -> dict:
+    return {
+        "Position": pos,
+        "Name + ID": f"{name} ({pid})",
+        "Name": name,
+        "ID": str(pid),
+        "Roster Position": slot,
+        "RosterSlot": slot,
+        "Salary": salary,
+        "Game Info": game,
+        "TeamAbbrev": team,
+        "AvgPointsPerGame": fppg,
+        "Projection": fppg,
+        "Include": True,
+        "Captain": True,
+        "Lock": False,
+    }
+
+
+def _showdown_pair(pos, name, flex_id, team, flex_salary, fppg, game) -> list:
+    return [
+        _showdown_row(pos, name, flex_id + 1, "CPT", team, int(flex_salary * 1.5), fppg, game),
+        _showdown_row(pos, name, flex_id, "FLEX", team, flex_salary, fppg, game),
+    ]
+
+
+def test_showdown_off_game_keeps_dst_at_captain_and_flex():
+    """DST rows stay at CPT and FLEX. The captain ban still blocks a DST captain."""
+    on = "PHI@DAL 09/10/2025 04:25PM ET"
+    off = "KC@BUF 09/10/2025 08:20PM ET"
+    rows = []
+    rows += _showdown_pair("QB", "Jalen Hurts", 100, "PHI", 8000, 18, on)
+    rows += _showdown_pair("RB", "Saquon Barkley", 110, "PHI", 7000, 16, on)
+    rows += _showdown_pair("WR", "DeVonta Smith", 120, "PHI", 6000, 14, on)
+    rows += _showdown_pair("WR", "A.J. Brown", 130, "PHI", 5500, 13, on)
+    rows += _showdown_pair("TE", "Dallas Goedert", 140, "PHI", 5000, 12, on)
+    rows += _showdown_pair("QB", "Dak Prescott", 200, "DAL", 7500, 15, on)
+    rows += _showdown_pair("DST", "Chiefs", 300, "KC", 4000, 40, off)
+    rows += _showdown_pair("DST", "Bills", 310, "BUF", 3800, 8, off)
+    rows += _showdown_pair("WR", "Xavier Worthy", 320, "KC", 9000, 60, off)
+    pool = pd.DataFrame(rows)
+    filtered = generation_pool_for_games(pool, ["KC@BUF"], showdown=True)
+    dst = filtered.loc[filtered["Position"].eq("DST")]
+    assert set(zip(dst["Name"], dst["RosterSlot"])) == {
+        ("Chiefs", "CPT"),
+        ("Chiefs", "FLEX"),
+        ("Bills", "CPT"),
+        ("Bills", "FLEX"),
+    }
+    assert "Xavier Worthy" not in set(filtered["Name"])
+    assert set(filtered.loc[filtered["TeamAbbrev"].eq("PHI"), "Name"]) == {
+        "Jalen Hurts",
+        "Saquon Barkley",
+        "DeVonta Smith",
+        "A.J. Brown",
+        "Dallas Goedert",
+    }
+    # An individually excluded defense loses both roster rows.
+    excluded = pool.copy()
+    excluded.loc[excluded["Name"].eq("Chiefs"), "Include"] = False
+    without_chiefs = generation_pool_for_games(excluded, ["KC@BUF"], showdown=True)
+    assert "Chiefs" not in set(without_chiefs["Name"])
+    assert set(without_chiefs.loc[without_chiefs["Name"].eq("Bills"), "RosterSlot"]) == {
+        "CPT",
+        "FLEX",
+    }
+
+    optimizer = NFLShowdownOptimizer()
+    optimizer.jitter_pct = (0.0, 0.0)
+    optimizer.load_from_dataframe(filtered)
+    optimizer.configure_showdown_rules(
+        min_salary_cap=None,
+        max_salary_cap=50_000,
+        min_teams=None,
+        game_script_correlation=False,
+        max_k_dst_combined=None,
+        max_kickers=None,
+        ban_dst=False,
+        ban_k_dst_captain=True,
+    )
+    optimizer.set_lineup_count(1)
+    lineup = optimizer.generate_lineups()[0]
+    names = {str(name).strip() for name in lineup["Name"]}
+    assert "Xavier Worthy" not in names
+    assert "Chiefs" in names
+    captain = lineup.loc[lineup["Slot"].eq("CPT")].iloc[0]
+    assert str(captain["Position"]).strip() not in {"DST", "K"}
+    assert str(captain["Name"]).strip() != "Chiefs"
+
+
+def _player_editor(at):
+    for editor in at.data_editor:
+        value = getattr(editor, "value", None)
+        if value is None:
+            continue
+        columns = set(getattr(value, "columns", []))
+        if {"Include", "Name", "Position"} <= columns and "On" not in columns:
+            return editor
+    raise AssertionError("player table was not on the page")
+
+
+def test_unchecking_a_game_keeps_its_defenses_in_the_player_table(monkeypatch):
+    """The On checkbox, the player table, and the game filter show the same pool."""
+    app_test = pytest.importorskip("streamlit.testing.v1")
+    monkeypatch.setattr("src.vegas_cache.fetch_vegas_lines", lambda *args, **kwargs: {})
+    monkeypatch.setattr("src.weather.fetch_slate_weather", lambda *args, **kwargs: {})
+
+    at = app_test.AppTest.from_file(
+        str(Path(__file__).resolve().parents[1] / "app.py"),
+        default_timeout=120,
+    )
+    game = "KC@BUF 09/10/2025 08:20PM ET"
+    other = "PHI@DAL 09/10/2025 04:25PM ET"
+    raw = pd.DataFrame(
+        [
+            _player("Xavier Worthy", "KC", "3009", game, position="WR", Projection=11.5),
+            _player("Chiefs", "KC", "5007", game, position="DST", Projection=9.0),
+            _player("Bills", "BUF", "5001", game, position="DST", Projection=8.0),
+            _player("A.J. Brown", "PHI", "3005", other, position="WR", Projection=16.0),
+        ]
+    )
+    _load_games_page(at, {}, raw)
+    at.session_state["pool_signature"] = "dst-stay"
+    at.run(timeout=120)
+    assert not at.exception, at.exception
+    captions = " ".join(item.value for item in at.caption)
+    assert "Defenses from an unchecked game stay in." in captions
+    assert "Using preset defaults (no overrides)." in captions
+    assert not any("Overrides active" in item.value for item in at.info)
+
+    editor = _games_editor(at)
+    kc_row = list(editor.value["Matchup"]).index("KC @ BUF")
+    at.session_state[editor.key] = {
+        "edited_rows": {kc_row: {"On": False}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    at.run(timeout=120)
+    assert not at.exception, at.exception
+    assert at.session_state["disabled_games_by_slate"]["dst-stay"] == ["KC@BUF"]
+    stored = at.session_state["player_pool"]
+    assert bool(stored.loc[stored["Name"].eq("Xavier Worthy"), "Include"].iloc[0]) is True
+    assert bool(stored.loc[stored["Name"].eq("Chiefs"), "Include"].iloc[0]) is True
+    assert "Overrides active" not in " ".join(item.value for item in at.info)
+
+    players = _player_editor(at)
+    names = set(players.value["Name"])
+    assert names == {"Chiefs", "Bills", "A.J. Brown"}
+    pills = next(item for item in at.pills if item.label == "Game")
+    assert set(pills.options) == {"KC@BUF", "PHI@DAL"}
