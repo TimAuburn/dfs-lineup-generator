@@ -131,8 +131,8 @@ def test_unmatched_player_is_flagged_with_the_fppg_source():
     assert updated.loc[0, "ProjectionSource"] == "FPPG"
     assert [item["name"] for item in report["unmatched"]] == ["Unlisted Rookie"]
     warning = non_sleeper_projection_warning(updated, _contract(updated))
-    assert warning.startswith("1 player not using a Sleeper projection:")
-    assert "Unlisted Rookie: using FPPG" in warning
+    assert warning.startswith("1 player not using a Sleeper projection.")
+    assert "Unmatched: Unlisted Rookie: using FPPG" in warning
     assert "3000" not in warning
 
 
@@ -472,3 +472,151 @@ def test_warning_renders_above_generate():
         if "Darren Waller: DK TB vs Sleeper CAR, using FPPG" in item.value
     )
     assert "1 player not using a Sleeper projection" in pool_warning
+
+
+def _blank(first, last, team, position, player_id):
+    row = _record(first, last, team, position, 0, player_id=player_id)
+    row["stats"] = {}
+    return row
+
+
+def test_excluded_players_are_left_out_of_the_warning():
+    index = index_projections(
+        [
+            _blank("Out", "Owen", "SEA", "WR", "1"),
+            _blank("Bench", "Guy", "SEA", "WR", "2"),
+        ]
+    )
+    pool = pd.DataFrame(
+        [
+            _row(
+                ID="1",
+                Name="Out Owen",
+                Position="WR",
+                TeamAbbrev="SEA",
+                Salary=15000,
+                AvgPointsPerGame=12.0,
+                Projection=12.0,
+                Injury="OUT",
+            ),
+            _row(
+                ID="2",
+                Name="Bench Guy",
+                Position="WR",
+                TeamAbbrev="SEA",
+                Salary=3000,
+                AvgPointsPerGame=1.0,
+                Projection=1.0,
+            ),
+        ]
+    )
+    updated, _report = match_sleeper_pool(pool, index)
+    warning = non_sleeper_projection_warning(updated, _contract(updated))
+
+    assert float(updated.loc[0, "Projection"]) == pytest.approx(12.0)
+    assert "Out Owen" not in warning
+    assert "IR" not in warning
+    assert warning.startswith("1 player not using a Sleeper projection.")
+    assert "1 other player is not listed" in warning
+    assert "Bench Guy" not in warning
+
+
+def test_relevant_players_are_named_in_salary_order_and_the_rest_are_a_count():
+    index = index_projections(
+        [
+            _blank("Mac", "Jones", "SF", "QB", "1"),
+            _blank("Mack", "Hollins", "NE", "WR", "2"),
+            _blank("Bench", "Guy", "SEA", "WR", "3"),
+            _blank("Jalen", "McMillan", "TB", "WR", "4"),
+        ]
+    )
+    pool = pd.DataFrame(
+        [
+            _row(ID="2", Name="Mack Hollins", Position="WR", TeamAbbrev="NE", Salary=4100, AvgPointsPerGame=10.0, Projection=10.0),
+            _row(ID="3", Name="Bench Guy", Position="WR", TeamAbbrev="SEA", Salary=3000, AvgPointsPerGame=1.0, Projection=1.0),
+            _row(
+                ID="4",
+                Name="Jalen McMillan",
+                Position="WR",
+                TeamAbbrev="TB",
+                Salary=3200,
+                AvgPointsPerGame=1.0,
+                Projection=1.0,
+                Injury="Q",
+            ),
+            _row(ID="1", Name="Mac Jones", Position="QB", TeamAbbrev="SF", Salary=5400, AvgPointsPerGame=1.0, Projection=1.0),
+        ]
+    )
+    updated, _report = match_sleeper_pool(pool, index)
+    warning = non_sleeper_projection_warning(updated, _contract(updated))
+    named, _, _rest = warning.partition(". ")
+
+    assert warning.startswith("4 players not using a Sleeper projection:")
+    assert named.index("Mac Jones") < named.index("Mack Hollins") < named.index("Jalen McMillan")
+    assert "Bench Guy" not in warning
+    assert "1 other player is not listed" in warning
+    assert float(updated.loc[updated["Name"].eq("Mac Jones"), "Projection"].iloc[0]) == pytest.approx(1.0)
+
+
+def test_high_salary_healthy_player_without_a_projection_is_still_named():
+    index = index_projections([_blank("Mac", "Jones", "SF", "QB", "1")])
+    pool = pd.DataFrame(
+        [
+            _row(
+                ID="1",
+                Name="Mac Jones",
+                Position="QB",
+                TeamAbbrev="SF",
+                Salary=8000,
+                AvgPointsPerGame=4.0,
+                Projection=4.0,
+                Injury="",
+            )
+        ]
+    )
+    updated, _report = match_sleeper_pool(pool, index)
+    warning = non_sleeper_projection_warning(updated, _contract(updated))
+
+    assert updated.loc[0, "MatchStatus"] == "no_projection"
+    assert float(updated.loc[0, "Projection"]) == pytest.approx(4.0)
+    assert warning.startswith("1 player not using a Sleeper projection: Mac Jones:")
+    assert "no weekly Sleeper score, using FPPG" in warning
+
+
+def test_unmatched_reasons_name_the_knowable_cause_and_do_not_take_the_points():
+    index = index_projections(
+        [
+            _record("Travis", "Hunter", "JAX", "DB", 19.0, player_id="h"),
+            _record("Nick", "Mullens", "SEA", "QB", 14.0, player_id="m"),
+            _record("Josh", "Allen", "BUF", "QB", 22.0, player_id="a"),
+        ]
+    )
+    index["notes"] = [
+        {"name": "jk dobbins", "team": "", "position": "RB", "player_id": "6806"},
+        {"name": "jauan jennings", "team": "", "position": "WR", "player_id": "7049"},
+    ]
+    pool = pd.DataFrame(
+        [
+            _row(ID="d", Name="J.K. Dobbins", Position="RB", TeamAbbrev="DEN", Salary=4500, AvgPointsPerGame=6.25, Projection=6.25),
+            _row(ID="j", Name="Jauan Jennings", Position="WR", TeamAbbrev="MIN", Salary=3800, AvgPointsPerGame=2.3, Projection=2.3),
+            _row(ID="h", Name="Travis Hunter", Position="WR", TeamAbbrev="JAX", Salary=3400, AvgPointsPerGame=2.93, Projection=2.93),
+            _row(ID="m", Name="Nick Mullens", Position="QB", TeamAbbrev="JAX", Salary=4000, AvgPointsPerGame=1.0, Projection=1.0),
+            _row(ID="a", Name="Josh Allen", Position="QB", TeamAbbrev="BUF", Salary=7000, AvgPointsPerGame=20.0, Projection=20.0),
+        ]
+    )
+    updated, _report = match_sleeper_pool(pool, index)
+    by_name = updated.set_index("Name")
+    warning = non_sleeper_projection_warning(updated, _contract(updated))
+    named, _, unmatched = warning.partition(" Unmatched: ")
+
+    assert float(by_name.loc["J.K. Dobbins", "Projection"]) == pytest.approx(6.25)
+    assert float(by_name.loc["Travis Hunter", "Projection"]) == pytest.approx(2.93)
+    assert float(by_name.loc["Nick Mullens", "Projection"]) == pytest.approx(1.0)
+    assert float(by_name.loc["Josh Allen", "Projection"]) == pytest.approx(22.0)
+    assert by_name.loc["J.K. Dobbins", "MatchStatus"] == "unmatched"
+    assert by_name.loc["Travis Hunter", "MatchStatus"] == "unmatched"
+    assert "J.K. Dobbins: no team in Sleeper, using FPPG" in named
+    assert "Jauan Jennings: no team in Sleeper, using FPPG" in unmatched
+    assert "Travis Hunter: position mismatch, Sleeper DB, using FPPG" in unmatched
+    assert "Nick Mullens: DK JAX vs Sleeper SEA, using FPPG" in unmatched
+    assert "Josh Allen" not in warning

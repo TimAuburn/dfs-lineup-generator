@@ -223,26 +223,64 @@ def index_projections(records: object) -> dict:
             candidate = _candidate_from_projection(row)
             if candidate is not None:
                 players.append(candidate)
-    return {"projections": players, "depth": []}
+    return {"projections": players, "depth": [], "notes": []}
+
+
+def _notes_for_slate(notes: list[dict], pool: object) -> list[dict]:
+    """Keep explain-only rows whose name is on this slate.
+
+    The players feed has a note for every non-skill or teamless athlete.
+    The cache and the matcher only need the names on the uploaded file.
+    """
+    if not isinstance(pool, pd.DataFrame) or pool.empty or "Name" not in pool.columns:
+        return notes
+    wanted = {normalize_player_name(name) for name in pool["Name"].tolist()}
+    wanted.discard("")
+    if not wanted:
+        return notes
+    return [note for note in notes if note.get("name") in wanted]
+
+
+def _identity_note(name: str, team: str, position: str, player_id: str) -> dict:
+    """A Sleeper identity that is not a projection candidate.
+
+    Used only to explain an unmatched salary row. It is not matched and it
+    does not supply points.
+    """
+    return {
+        "name": name,
+        "team": team,
+        "position": position,
+        "player_id": player_id,
+    }
 
 
 def index_depth_chart(players: object) -> dict:
-    """Depth-chart candidates. The weekly feed does not include depth order."""
+    """Depth-chart candidates. The weekly feed does not include depth order.
+
+    Players with no team, and players whose position is not a skill spot,
+    are kept on ``notes`` so an unmatched row can say why. They are not
+    depth-chart matches.
+    """
     depth: list[dict] = []
+    notes: list[dict] = []
     if isinstance(players, dict):
         for key, player in players.items():
             if not isinstance(player, dict):
                 continue
             position = _primary_position(player.get("position"))
-            if position not in _SKILL_POSITIONS and position not in {"QB", "RB", "WR", "TE", "K"}:
-                continue
             team = dk_team(player.get("team"))
-            if not team:
-                continue
             first = str(player.get("first_name") or "").strip()
             last = str(player.get("last_name") or "").strip()
             name = normalize_player_name(f"{first} {last}".strip())
             if not name:
+                continue
+            skill = position in _SKILL_POSITIONS or position in {"QB", "RB", "WR", "TE", "K"}
+            if not team or not skill:
+                notes.append(
+                    _identity_note(name, team, position, str(player.get("player_id") or key or "").strip())
+                )
+            if not skill or not team:
                 continue
             order = _depth_order(player.get("depth_chart_order"))
             depth.append(
@@ -260,14 +298,18 @@ def index_depth_chart(players: object) -> dict:
                     "feed_updated_at": None,
                 }
             )
-    return {"projections": [], "depth": depth}
+    return {"projections": [], "depth": depth, "notes": notes}
 
 
 def merge_sleeper_indexes(projections: object, depth: object) -> dict:
-    """Keep both feeds. A blank depth injury does not erase a projection injury."""
+    """Keep both feeds. A blank depth injury does not erase a projection injury.
+
+    ``notes`` explain unmatched rows. They are not candidates.
+    """
     return {
         "projections": _candidate_rows(projections, "projections"),
         "depth": _candidate_rows(depth, "depth"),
+        "notes": _candidate_rows(projections, "notes") + _candidate_rows(depth, "notes"),
     }
 
 
@@ -441,12 +483,41 @@ def _exact_other_team(
     return None
 
 
-def _select_candidates(row: pd.Series, projections: list[dict], depth: list[dict]) -> dict:
+def _positions_on_team(rows: list[dict], name: str, team: str, position: str) -> list[str]:
+    """Sleeper positions for this name and team that are not the DK position."""
+    found: list[str] = []
+    for candidate in rows:
+        if candidate.get("name") != name or candidate.get("team") != team:
+            continue
+        if _positions_compatible(position, candidate.get("position")):
+            continue
+        token = _primary_position(candidate.get("position"))
+        if token and token not in found:
+            found.append(token)
+    return found
+
+
+def _teamless_only(name: str, projections: list[dict], depth: list[dict], notes: list[dict]) -> bool:
+    """True when every Sleeper row for this name has no team."""
+    saw_team = False
+    saw_open = False
+    for candidate in (*projections, *depth, *notes):
+        if candidate.get("name") != name:
+            continue
+        if candidate.get("team"):
+            saw_team = True
+        else:
+            saw_open = True
+    return saw_open and not saw_team
+
+
+def _select_candidates(row: pd.Series, projections: list[dict], depth: list[dict], notes: list[dict] | None = None) -> dict:
     team = dk_team(row.get("TeamAbbrev"))
     position = _primary_position(row.get("Position"))
     name = normalize_player_name(row.get("Name"))
     sleeper_id = _row_sleeper_id(row)
     label = f"{row.get('Name')} ({team} {position})".strip()
+    notes = notes or []
 
     def team_pos(candidates: list[dict]) -> list[dict]:
         return [
@@ -502,15 +573,26 @@ def _select_candidates(row: pd.Series, projections: list[dict], depth: list[dict
                     "reason": f"{label} is {other_team} on Sleeper and {team} on DraftKings.",
                     "sleeper_team": other_team,
                 }
-            wrong_position = [
-                candidate
-                for candidate in projections
-                if candidate.get("name") == name
-                and candidate.get("team") == team
-                and not _positions_compatible(position, candidate.get("position"))
-            ]
-            if wrong_position:
-                return {"status": "unmatched", "reason": f"{label} position does not match the Sleeper player."}
+            other_positions = _positions_on_team(projections, name, team, position)
+            other_positions.extend(
+                token
+                for token in _positions_on_team(depth, name, team, position)
+                + _positions_on_team(notes, name, team, position)
+                if token not in other_positions
+            )
+            if other_positions:
+                # Same name and team, different position. Do not take the points.
+                return {
+                    "status": "unmatched",
+                    "reason": f"{label} position does not match the Sleeper player.",
+                    "explain": f"position mismatch, Sleeper {other_positions[0]}",
+                }
+            if _teamless_only(name, projections, depth, notes):
+                return {
+                    "status": "unmatched",
+                    "reason": f"{label} has no team in Sleeper.",
+                    "explain": "no team in Sleeper",
+                }
             return {"status": "unmatched", "reason": f"{label} was not on the Sleeper week feed."}
 
     proj_groups = _unique_players(proj_hits)
@@ -615,8 +697,10 @@ def match_sleeper_pool(pool: pd.DataFrame, index: object) -> tuple[pd.DataFrame,
         return updated, report
     projections = _candidate_rows(index, "projections")
     depth = _candidate_rows(index, "depth")
+    notes = _candidate_rows(index, "notes")
     _renormalize_candidates(projections)
     _renormalize_candidates(depth)
+    _renormalize_candidates(notes)
     if "Projection" not in updated.columns:
         updated["Projection"] = pd.to_numeric(updated.get("AvgPointsPerGame", 0.0), errors="coerce")
     updated["Projection"] = pd.to_numeric(updated["Projection"], errors="coerce").astype(float)
@@ -635,11 +719,12 @@ def match_sleeper_pool(pool: pd.DataFrame, index: object) -> tuple[pd.DataFrame,
     updated["ScoringNote"] = ""
     updated["StarterFallback"] = False
     updated["SleeperTeam"] = ""
+    updated["MatchExplain"] = ""
 
     identities: dict[tuple, dict] = {}
     for idx, row in updated.iterrows():
         identity = _identity(row.get("Name"), row.get("TeamAbbrev"), row.get("Position"))
-        choice = _select_candidates(row, projections, depth)
+        choice = _select_candidates(row, projections, depth, notes)
         status = choice["status"]
         dk_injury = injury_status_for_player(row.get("Name"), row.get("Injury"))
         note = ""
@@ -662,6 +747,7 @@ def match_sleeper_pool(pool: pd.DataFrame, index: object) -> tuple[pd.DataFrame,
         updated.at[idx, "PreLock"] = "Q" if injury == "QUESTIONABLE" else ""
         updated.at[idx, "MatchStatus"] = status
         updated.at[idx, "SleeperTeam"] = str(choice.get("sleeper_team") or "")
+        updated.at[idx, "MatchExplain"] = str(choice.get("explain") or "")
         score = choice.get("score") if isinstance(choice.get("score"), dict) else {}
         if status == "projection" and points is not None:
             updated.at[idx, "Projection"] = float(points)
@@ -1257,6 +1343,7 @@ def load_sleeper_index(
         except _FETCH_ERRORS as exc:
             players_error = f"players_fetch_failed:{type(exc).__name__}"
         index = merge_sleeper_indexes(projections, depth)
+        index["notes"] = _notes_for_slate(index.get("notes") or [], pool)
         feed_stamp = _max_feed_stamp(index)
         cache_meta = {
             "fingerprint": fingerprint,
@@ -1759,8 +1846,11 @@ def non_sleeper_projection_warning(pool: object, summary: object) -> str:
     Empty unless ``summary`` is the match that produced ``pool``. A different
     slate, a week that was not applied, or a pool without match rows does not
     reuse names from another run. Captain and flex rows are one player.
-    OUT, IR, and Doubtful players are listed apart from the main count.
-    Questionable players and starters lead that count.
+    OUT, IR, and Doubtful players are left out of the count and the names.
+    The named list is the higher-salary, higher-FPPG, questionable, and
+    probable players. Other flagged players are a count. Unmatched players
+    who are not in that list are named separately, with the reason when
+    the feed shows no team, a different position, or a different team.
     """
     if not isinstance(pool, pd.DataFrame) or pool.empty:
         return ""
