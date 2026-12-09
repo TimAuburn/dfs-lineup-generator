@@ -14,15 +14,29 @@ import pytest
 
 from src.exporter import CLASSIC_UPLOAD_COLUMNS, lineups_to_dk_upload_csv
 from src.lineup_rules import (
+    OWNERSHIP_CAP_NOT_APPLIED,
+    partial_ownership_message,
+    QB_WINDOW_NOT_APPLIED,
+    RULE_BRING_TOP,
+    RULE_DST_SALARY,
     RULE_FAVORITE,
+    RULE_OWN_WR1,
     RULE_PRIMARY,
+    RULE_QB_WINDOW,
     ConstructionSettings,
     assess_lineup,
     construction_problem_messages,
+    lineup_bring_back_is_wr1_or_rb1,
+    lineup_includes_own_wr1,
     team_is_favorite,
     team_is_underdog,
 )
-from src.optimizer import NFLClassicOptimizer, NFLShowdownOptimizer
+from src.optimizer import (
+    NFLClassicOptimizer,
+    NFLShowdownOptimizer,
+    optimize_preference_shares,
+)
+from src.portfolio import appearances_allowed, appearances_needed, team_stack_counts, normalize_stack_spec
 from src.parser import parse_dk_csv
 from src.presets import ContestPreset, apply_preset, format_preset_summary, get_preset_config
 
@@ -93,6 +107,12 @@ def _solve(rows, *, settings: ConstructionSettings, spreads=None, n: int = 1):
     optimizer.favorite_margin = settings.favorite_margin
     optimizer.ban_underdog_rbs = settings.ban_underdog_rbs
     optimizer.underdog_margin = settings.underdog_margin
+    optimizer.ban_qb_favorite_window = settings.ban_qb_favorite_window
+    optimizer.qb_favorite_low = settings.qb_favorite_low
+    optimizer.qb_favorite_high = settings.qb_favorite_high
+    optimizer.max_dst_salary = settings.max_dst_salary
+    optimizer.own_wr1 = settings.own_wr1
+    optimizer.bring_back_top = settings.bring_back_top
     optimizer.set_vegas_spreads(spreads or {})
     optimizer.set_lineup_count(n)
     lineups = optimizer.generate_lineups()
@@ -117,6 +137,12 @@ def test_large_gpp_defaults_turn_three_rules_on_and_the_underdog_rule_off():
     assert cfg.favorite_margin == 7
     assert cfg.ban_underdog_rbs is False
     assert cfg.underdog_margin == 7
+    assert cfg.ban_qb_favorite_window is True
+    assert cfg.qb_favorite_low == 7
+    assert cfg.qb_favorite_high == 9.5
+    assert cfg.max_dst_salary == 3_400
+    assert cfg.own_wr1_share == 0
+    assert cfg.bring_back_top_share == 0
     rows = dict(format_preset_summary(cfg))
     assert "WR/TE" in rows["Primary stack"]
     assert "including DST" in rows["QB game players"]
@@ -124,6 +150,10 @@ def test_large_gpp_defaults_turn_three_rules_on_and_the_underdog_rule_off():
     assert rows["Secondary mini-stack"].startswith("At least 1")
     assert "at least 7" in rows["Favorite RB + DST"]
     assert rows["Underdog RB restriction"] == "Off"
+    assert "7–9.5" in rows["QB favorite window"]
+    assert rows["Max DST salary"] == "$3,400"
+    assert rows["QB's own WR1"] == "Off"
+    assert rows["Bring-back WR1 or RB1"] == "Off"
     for preset in (
         ContestPreset.CLASSIC_CASH,
         ContestPreset.CLASSIC_SMALL_GPP,
@@ -135,6 +165,10 @@ def test_large_gpp_defaults_turn_three_rules_on_and_the_underdog_rule_off():
         assert other.mini_stack is False
         assert other.rb_dst_favorite is False
         assert other.ban_underdog_rbs is False
+        assert other.ban_qb_favorite_window is False
+        assert other.max_dst_salary is None
+        assert other.own_wr1_share == 0
+        assert other.bring_back_top_share == 0
 
 
 def test_large_gpp_lineups_meet_rules_that_are_on_or_the_shortfall_is_named():
@@ -553,3 +587,450 @@ def test_a_primary_stack_the_pool_cannot_afford_is_named_instead_of_returning_no
     assert "Patrick Mahomes" not in set(lineups[0]["Name"])
     assert optimizer.last_construction_report is not None
     assert RULE_PRIMARY in optimizer.last_construction_report.message
+
+
+def _classic_pool(*rows) -> pd.DataFrame:
+    return pd.DataFrame(rows)
+
+
+def _message(optimizer) -> str:
+    report = optimizer.last_construction_report
+    return "" if report is None else report.message
+
+
+def test_ownership_cap_names_missing_data_and_leaves_lineups_unchanged():
+    frame = parse_dk_csv(MOCK_CSV)
+    off = _quiet()
+    off.load_from_dataframe(frame)
+    off.max_cumulative_ownership = None
+    off.set_lineup_count(1)
+    plain = off.generate_lineups()
+
+    missing = _quiet()
+    missing.load_from_dataframe(frame)
+    missing.max_cumulative_ownership = 1.25
+    missing.set_lineup_count(1)
+    capped = missing.generate_lineups()
+    assert _ids(capped) == _ids(plain)
+    assert OWNERSHIP_CAP_NOT_APPLIED in _message(missing)
+    assert "partial ownership data" not in _message(missing)
+
+    complete = frame.copy()
+    complete["Ownership"] = 0.01
+    complete_opt = _quiet()
+    complete_opt.load_from_dataframe(complete)
+    complete_opt.max_cumulative_ownership = 1.25
+    complete_opt.set_lineup_count(1)
+    complete_opt.generate_lineups()
+    assert OWNERSHIP_CAP_NOT_APPLIED not in _message(complete_opt)
+
+
+def test_complete_ownership_still_applies_the_cap():
+    """A full ownership column keeps the cap, and a tight cap changes the lineup."""
+    game = _game("KC", "BUF")
+    other = _game("PHI", "DAL")
+    rows = [
+        _row("QB", "Patrick Mahomes", 1, "KC", 7000, 40, game),
+        _row("QB", "Josh Allen", 2, "BUF", 6000, 10, game),
+        _row("RB", "Isiah Pacheco", 3, "KC", 5000, 12, game),
+        _row("RB", "James Cook", 4, "BUF", 5000, 12, game),
+        _row("WR", "Xavier Worthy", 5, "KC", 4000, 10, game),
+        _row("WR", "Rashee Rice", 6, "KC", 4000, 10, game),
+        _row("WR", "Khalil Shakir", 7, "BUF", 4000, 10, game),
+        _row("TE", "Travis Kelce", 8, "KC", 4000, 10, game),
+        _row("WR", "AJ Brown", 9, "PHI", 4000, 8, other),
+        _row("RB", "Saquon Barkley", 10, "PHI", 5000, 8, other),
+        _row("DST", "Eagles", 11, "PHI", 3000, 6, other),
+    ]
+    frame = _classic_pool(*rows)
+    frame["Ownership"] = 0.01
+    frame.loc[frame["Name"] == "Patrick Mahomes", "Ownership"] = 0.9
+
+    def _run(cap):
+        optimizer = _quiet()
+        optimizer.load_from_dataframe(frame)
+        optimizer.max_cumulative_ownership = cap
+        optimizer.set_lineup_count(1)
+        return optimizer, optimizer.generate_lineups()
+
+    open_opt, open_lineups = _run(None)
+    tight_opt, tight_lineups = _run(0.5)
+    assert "Patrick Mahomes" in set(open_lineups[0]["Name"])
+    assert "Patrick Mahomes" not in set(tight_lineups[0]["Name"])
+    assert OWNERSHIP_CAP_NOT_APPLIED not in _message(tight_opt)
+    assert "partial ownership data" not in _message(tight_opt)
+    assert OWNERSHIP_CAP_NOT_APPLIED not in _message(open_opt)
+
+
+def _legacy_ownership_cap(self, pydfs_optimizer) -> None:
+    """c56daa7: apply the cap whenever anyone has ownership, and say nothing."""
+    self._ownership_cap_note = None
+    if self.max_cumulative_ownership is None:
+        return
+    pool = list(pydfs_optimizer.player_pool.filtered_players)
+    owned = [player for player in pool if player.projected_ownership is not None]
+    if not owned:
+        return
+    avg_cap = float(self.max_cumulative_ownership) / float(len(self.roster_slots))
+    pydfs_optimizer.set_projected_ownership(max_projected_ownership=avg_cap)
+
+
+def _solve_ownership(frame, cap, *, legacy: bool = False):
+    optimizer = _quiet()
+    optimizer.load_from_dataframe(frame)
+    optimizer.max_cumulative_ownership = cap
+    optimizer.set_lineup_count(1)
+    if legacy:
+        optimizer._apply_ownership_cap = _legacy_ownership_cap.__get__(
+            optimizer, type(optimizer)
+        )
+    return optimizer, optimizer.generate_lineups()
+
+
+def test_partial_ownership_applies_the_cap_and_names_the_count():
+    """Players with a number are capped. Players without one are not.
+
+    The lineup ids match the c56daa7 apply path. Only the warning is new.
+    """
+    game = _game("KC", "BUF")
+    other = _game("PHI", "DAL")
+    rows = [
+        _row("QB", "Patrick Mahomes", 1, "KC", 7000, 40, game),
+        _row("QB", "Josh Allen", 2, "BUF", 6000, 18, game),
+        _row("RB", "Isiah Pacheco", 3, "KC", 5000, 12, game),
+        _row("RB", "James Cook", 4, "BUF", 5000, 12, game),
+        _row("WR", "Xavier Worthy", 5, "KC", 4000, 10, game),
+        _row("WR", "Rashee Rice", 6, "KC", 4000, 10, game),
+        _row("WR", "Khalil Shakir", 7, "BUF", 4000, 10, game),
+        _row("TE", "Travis Kelce", 8, "KC", 4000, 10, game),
+        _row("WR", "AJ Brown", 9, "PHI", 4000, 8, other),
+        _row("RB", "Saquon Barkley", 10, "PHI", 5000, 8, other),
+        _row("DST", "Eagles", 11, "PHI", 3000, 6, other),
+    ]
+    frame = _classic_pool(*rows)
+    # One owned player. Everyone else is missing, so coverage is under 90%.
+    frame["Ownership"] = pd.NA
+    frame.loc[frame["Name"] == "Patrick Mahomes", "Ownership"] = 0.8
+
+    open_opt, open_lineups = _solve_ownership(frame, None)
+    current, current_lineups = _solve_ownership(frame, 0.5)
+    legacy, legacy_lineups = _solve_ownership(frame, 0.5, legacy=True)
+
+    assert "Patrick Mahomes" in set(open_lineups[0]["Name"])
+    assert "Patrick Mahomes" not in set(current_lineups[0]["Name"])
+    assert "Josh Allen" in set(current_lineups[0]["Name"])
+    assert _ids(current_lineups) == _ids(legacy_lineups)
+    assert _message(legacy) == ""
+    text = _message(current)
+    assert text == partial_ownership_message(1, len(frame))
+    assert text == "Ownership cap applied to 1 of 11 players (partial ownership data)"
+    assert OWNERSHIP_CAP_NOT_APPLIED not in text
+    assert _message(open_opt) == ""
+
+
+def _window_slate():
+    """Ten games. Three quarterbacks sit in the 7–9.5 window; one of them is locked."""
+    rows = []
+    spreads = {}
+    pairs = [
+        ("KC", "BUF", -8.0),
+        ("PHI", "DAL", -7.0),
+        ("BAL", "CIN", -9.5),
+        ("DET", "GB", -6.5),
+        ("SF", "SEA", -10.0),
+        ("MIA", "IND", 3.0),
+        ("TB", "ATL", 0.0),
+        ("LAC", "DEN", -3.0),
+        ("MIN", "CHI", None),
+        ("NYJ", "NE", -1.0),
+    ]
+    for index, (away, home, spread) in enumerate(pairs, start=1):
+        game = _game(away, home)
+        rows.append(_row("QB", f"QB {away}", 1000 + index, away, 6000, 30 - index, game))
+        rows.append(_row("RB", f"RB {away}", 2000 + index, away, 5000, 12, game))
+        rows.append(_row("RB", f"RB {home}", 2100 + index, home, 4500, 10, game))
+        rows.append(_row("WR", f"WR {away}", 3000 + index, away, 4000, 9, game))
+        rows.append(_row("WR", f"WR {home}", 3100 + index, home, 3800, 8, game))
+        rows.append(_row("TE", f"TE {away}", 4000 + index, away, 3000, 6, game))
+        rows.append(_row("DST", f"DST {home}", 5000 + index, home, 2500, 5, game))
+        if spread is not None:
+            spreads[away] = spread
+            spreads[home] = -spread
+    return rows, spreads
+
+
+def test_qb_favorite_window_drops_unlocked_qbs_and_keeps_a_locked_one():
+    rows, spreads = _window_slate()
+    settings = ConstructionSettings(
+        ban_qb_favorite_window=True, qb_favorite_low=7.0, qb_favorite_high=9.5
+    )
+    optimizer, lineups, pool = _solve(rows, settings=settings, spreads=spreads, n=4)
+    assert len(lineups) == 4
+    window_teams = {"KC", "PHI", "BAL"}
+    for lineup in lineups:
+        quarterbacks = lineup[lineup["Position"] == "QB"]
+        for _, quarterback in quarterbacks.iterrows():
+            if str(quarterback["Team"]) in window_teams:
+                assert str(quarterback["ID"]) in optimizer.locked_player_ids
+    # Lock the 8-point favorite. He is the best quarterback, so he is used.
+    locked = _quiet()
+    locked.load_from_dataframe(pd.DataFrame(rows))
+    locked.ban_qb_favorite_window = True
+    locked.set_locked_players({"1001"})
+    locked.set_vegas_spreads(spreads)
+    locked.set_lineup_count(1)
+    locked_lineup = locked.generate_lineups()[0]
+    assert "QB KC" in set(locked_lineup["Name"])
+    assert assess_lineup(
+        locked_lineup,
+        settings,
+        pool=pool,
+        spreads=spreads,
+        locked_ids={"1001"},
+    ).failures == ()
+
+
+def test_qb_favorite_window_with_no_spreads_is_named_and_lineups_match():
+    rows, _spreads = _window_slate()
+    on = ConstructionSettings(ban_qb_favorite_window=True)
+    off = ConstructionSettings()
+    optimizer, lineups, _ = _solve(rows, settings=on, spreads={}, n=2)
+    plain, plain_lineups, _ = _solve(rows, settings=off, spreads={}, n=2)
+    assert _ids(lineups) == _ids(plain_lineups)
+    assert QB_WINDOW_NOT_APPLIED in _message(optimizer)
+    assert RULE_QB_WINDOW not in _message(plain)
+
+
+def test_dst_salary_cap_keeps_only_the_favorite_pairing_and_locks():
+    game = _game("KC", "BUF")
+    other = _game("PHI", "DAL")
+    rows = [
+        _row("QB", "Patrick Mahomes", 1, "KC", 6000, 20, game),
+        _row("RB", "Isiah Pacheco", 2, "KC", 5000, 15, game),
+        _row("WR", "Xavier Worthy", 3, "KC", 4000, 10, game),
+        _row("WR", "Rashee Rice", 4, "KC", 3500, 9, game),
+        _row("TE", "Travis Kelce", 5, "KC", 4000, 8, game),
+        _row("WR", "Khalil Shakir", 6, "BUF", 3000, 6, game),
+        _row("RB", "James Cook", 7, "BUF", 4000, 8, game),
+        # Over the cap, and the only favorite DST. Legal only with the Chiefs RB.
+        _row("DST", "Chiefs", 8, "KC", 4000, 20, game),
+        # Over the cap and not a favorite. Must stay out.
+        _row("DST", "Bills", 9, "BUF", 4500, 30, game),
+        _row("RB", "Saquon Barkley", 10, "PHI", 5000, 10, other),
+        _row("WR", "AJ Brown", 11, "PHI", 4000, 8, other),
+        _row("WR", "CeeDee Lamb", 12, "DAL", 4000, 8, other),
+        _row("TE", "Dallas Goedert", 13, "DAL", 3000, 5, other),
+        # Under the cap, but not favored, so the favorite rule bans it.
+        _row("DST", "Eagles", 14, "PHI", 3000, 4, other),
+    ]
+    spreads = {"KC": -10, "BUF": 10, "PHI": 3, "DAL": -3}
+    settings = ConstructionSettings(
+        rb_dst_favorite=True,
+        favorite_margin=7,
+        max_dst_salary=3400,
+    )
+    optimizer, lineups, pool = _solve(rows, settings=settings, spreads=spreads)
+    assert lineups
+    dst = lineups[0][lineups[0]["Position"] == "DST"].iloc[0]
+    assert dst["Team"] == "KC"
+    assert int(dst["Salary"]) > 3400
+    assert "Isiah Pacheco" in set(lineups[0]["Name"])
+    assert "Bills" not in set(lineups[0]["Name"])
+    assert assess_lineup(
+        lineups[0], settings, pool=pool, spreads=spreads
+    ).failures == ()
+
+    # Favorite rule off: the expensive DST is removed, and the cheap one is used.
+    plain = ConstructionSettings(max_dst_salary=3400)
+    _, cheap, _ = _solve(rows, settings=plain, spreads=spreads)
+    cheap_dst = cheap[0][cheap[0]["Position"] == "DST"].iloc[0]
+    assert int(cheap_dst["Salary"]) <= 3400
+    assert cheap_dst["Team"] != "KC"
+
+    # A locked expensive DST still appears.
+    locked = _quiet()
+    locked.load_from_dataframe(pd.DataFrame(rows))
+    locked.max_dst_salary = 3400
+    locked.set_locked_players({"9"})
+    locked.set_vegas_spreads(spreads)
+    locked.set_lineup_count(1)
+    locked_lineup = locked.generate_lineups()[0]
+    assert "9" in set(locked_lineup["ID"].astype(str))
+    assert "BUF" in set(locked_lineup.loc[locked_lineup["Position"] == "DST", "Team"])
+
+
+def test_dst_salary_cap_is_dropped_when_it_would_empty_the_pool():
+    game = _game("KC", "BUF")
+    other = _game("PHI", "DAL")
+    rows = [
+        _row("QB", "Patrick Mahomes", 1, "KC", 6000, 20, game),
+        _row("RB", "Isiah Pacheco", 2, "KC", 5000, 12, game),
+        _row("RB", "James Cook", 3, "BUF", 5000, 12, game),
+        _row("WR", "Xavier Worthy", 4, "KC", 4000, 10, game),
+        _row("WR", "Rashee Rice", 5, "KC", 3500, 9, game),
+        _row("WR", "Khalil Shakir", 6, "BUF", 3000, 8, game),
+        _row("TE", "Travis Kelce", 7, "KC", 3000, 7, game),
+        _row("WR", "AJ Brown", 8, "PHI", 4000, 8, other),
+        _row("DST", "Chiefs", 9, "KC", 4000, 12, game),
+        _row("DST", "Eagles", 10, "PHI", 3800, 8, other),
+    ]
+    settings = ConstructionSettings(max_dst_salary=3400)
+    optimizer, lineups, _ = _solve(rows, settings=settings, spreads={})
+    assert len(lineups) == 1
+    assert RULE_DST_SALARY in _message(optimizer)
+    assert "not applied" in _message(optimizer)
+    # The cap was dropped, so a DST over $3,400 can still be rostered.
+    assert int(lineups[0].loc[lineups[0]["Position"] == "DST", "Salary"].iloc[0]) > 3400
+
+
+def _share_slate():
+    """Six games. Each quarterback's WR1 is expensive and low-scoring."""
+    rows = []
+    pairs = [
+        ("KC", "BUF"),
+        ("PHI", "DAL"),
+        ("BAL", "CIN"),
+        ("DET", "GB"),
+        ("SF", "SEA"),
+        ("MIA", "IND"),
+    ]
+    for index, (away, home) in enumerate(pairs, start=1):
+        game = _game(away, home)
+        rows.append(_row("QB", f"QB {away}", 1000 + index, away, 6000, 25 - index, game))
+        rows.append(_row("RB", f"RB1 {away}", 2000 + index, away, 8000, 4, game))
+        rows.append(_row("RB", f"RB {away}", 2100 + index, away, 4500, 14, game))
+        rows.append(_row("RB", f"RB {home}", 2200 + index, home, 4200, 11, game))
+        # Highest salary WR, poor projection. This is WR1.
+        rows.append(_row("WR", f"WR1 {away}", 3000 + index, away, 7000, 1, game))
+        rows.append(_row("WR", f"WR {away}", 3100 + index, away, 4000, 16, game))
+        rows.append(_row("WR", f"WR1 {home}", 3200 + index, home, 6800, 1, game))
+        rows.append(_row("WR", f"WR {home}", 3300 + index, home, 3900, 13, game))
+        rows.append(_row("TE", f"TE {away}", 4000 + index, away, 3000, 7, game))
+        rows.append(_row("DST", f"DST {home}", 5000 + index, home, 2500, 5, game))
+    return rows
+
+
+def test_own_wr1_and_bring_back_shares_hold_with_exposure_caps():
+    rows = _share_slate()
+    frame = pd.DataFrame(rows)
+    total = 6
+    share = 0.5
+    needed = appearances_needed(share, total)
+    optimizer = _quiet()
+    optimizer.load_from_dataframe(frame)
+    optimizer.primary_stack = True
+    optimizer.primary_pass_catchers = 2
+    optimizer.primary_bring_backs = 1
+    optimizer.primary_game_min = 4
+    optimizer.primary_game_max = 6
+    optimizer.max_exposure = 0.50
+    optimizer.slate_aware_gpp = True
+    optimizer.require_wr_in_stack = True
+    optimizer.set_qb_stack(True, pass_catchers=2, bring_back=True, bring_back_position="SKILL")
+    optimizer.set_lineup_count(total)
+    lineups = optimize_preference_shares(
+        optimizer,
+        total,
+        own_wr1_share=share,
+        bring_back_share=share,
+    )
+    assert len(lineups) == total
+    pool = optimizer.last_projected_frame
+    own_hits = sum(1 for lineup in lineups if lineup_includes_own_wr1(lineup, pool))
+    bring_hits = sum(1 for lineup in lineups if lineup_bring_back_is_wr1_or_rb1(lineup, pool))
+    assert own_hits >= needed
+    assert bring_hits >= needed
+    assert RULE_OWN_WR1 not in _message(optimizer)
+    assert RULE_BRING_TOP not in _message(optimizer)
+    player_cap = appearances_allowed(0.50, total)
+    counts: dict[str, int] = {}
+    for lineup in lineups:
+        for player_id in lineup["ID"].astype(str):
+            counts[player_id] = counts.get(player_id, 0) + 1
+    assert counts
+    assert max(counts.values()) <= player_cap
+    stacks = team_stack_counts(lineups, normalize_stack_spec(["QB", "WR", ("WR", "TE")]))
+    stack_cap = appearances_allowed(0.40, total)
+    assert stacks
+    assert max(stacks.values()) <= stack_cap
+
+
+def test_share_shortfall_is_named_and_lineups_are_still_built():
+    game = _game("KC", "BUF")
+    other = _game("PHI", "DAL")
+    rows = [
+        _row("QB", "Patrick Mahomes", 1, "KC", 6000, 30, game),
+        _row("WR", "WR1", 2, "KC", 45000, 1, game),
+        _row("WR", "Cheap A", 3, "KC", 3000, 12, game),
+        _row("WR", "Cheap B", 4, "KC", 3000, 11, game),
+        _row("TE", "Travis Kelce", 5, "KC", 3000, 8, game),
+        _row("RB", "James Cook", 6, "BUF", 4000, 10, game),
+        _row("RB", "Isiah Pacheco", 7, "KC", 4000, 9, game),
+        _row("WR", "Khalil Shakir", 8, "BUF", 3000, 7, game),
+        _row("WR", "AJ Brown", 9, "PHI", 3000, 7, other),
+        _row("RB", "Saquon Barkley", 10, "PHI", 4000, 8, other),
+        _row("DST", "Eagles", 11, "PHI", 2500, 4, other),
+    ]
+    optimizer = _quiet()
+    optimizer.load_from_dataframe(pd.DataFrame(rows))
+    optimizer.set_lineup_count(2)
+    lineups = optimize_preference_shares(optimizer, 2, own_wr1_share=1.0)
+    assert len(lineups) == 2
+    pool = optimizer.last_projected_frame
+    assert sum(1 for lineup in lineups if lineup_includes_own_wr1(lineup, pool)) == 0
+    assert RULE_OWN_WR1 in _message(optimizer)
+    assert "2 were requested" in _message(optimizer)
+
+
+def test_bring_back_share_accepts_wr1_or_rb1():
+    game = _game("KC", "BUF")
+    other = _game("PHI", "DAL")
+    rows = [
+        _row("QB", "Patrick Mahomes", 1, "KC", 6000, 25, game),
+        _row("WR", "Xavier Worthy", 2, "KC", 5000, 15, game),
+        _row("TE", "Travis Kelce", 3, "KC", 4000, 12, game),
+        _row("WR", "Rashee Rice", 4, "KC", 3500, 10, game),
+        # Opposing RB1, best bring-back projection.
+        _row("RB", "James Cook", 5, "BUF", 7000, 18, game),
+        # Opposing WR1, poor projection.
+        _row("WR", "Khalil Shakir", 6, "BUF", 8000, 1, game),
+        # A cheaper opposing WR the solver would take without the share.
+        _row("WR", "Keon Coleman", 7, "BUF", 3000, 14, game),
+        _row("DST", "Bills", 8, "BUF", 2500, 4, game),
+        _row("RB", "Saquon Barkley", 9, "PHI", 4000, 8, other),
+        _row("RB", "Tony Pollard", 10, "DAL", 3500, 6, other),
+        _row("WR", "AJ Brown", 11, "PHI", 4000, 8, other),
+        _row("WR", "CeeDee Lamb", 12, "DAL", 4000, 8, other),
+        _row("TE", "Dallas Goedert", 13, "PHI", 3000, 5, other),
+        _row("DST", "Eagles", 14, "PHI", 2200, 2, other),
+    ]
+    settings = ConstructionSettings(
+        primary_stack=True,
+        pass_catchers=2,
+        bring_backs=1,
+        game_min=4,
+        game_max=4,
+        bring_back_top=True,
+    )
+    _, lineups, pool = _solve(rows, settings=settings)
+    bring = lineups[0][lineups[0]["Team"] == "BUF"]
+    bring = bring[bring["Position"].isin(["RB", "WR", "TE"])]
+    # The Bills DST uses one of the four game spots, so one bring-back fits.
+    assert set(bring["Name"]) <= {"James Cook", "Khalil Shakir"}
+    assert set(bring["Name"]) & {"James Cook", "Khalil Shakir"}
+    assert lineup_bring_back_is_wr1_or_rb1(lineups[0], pool)
+
+
+def test_zero_share_matches_one_generate_call():
+    rows = _share_slate()
+    frame = pd.DataFrame(rows)
+
+    def _build():
+        optimizer = _quiet()
+        optimizer.load_from_dataframe(frame)
+        optimizer.set_lineup_count(2)
+        return optimizer
+
+    direct = _build().generate_lineups()
+    shared = optimize_preference_shares(_build(), 2, own_wr1_share=0, bring_back_share=0)
+    assert _ids(shared) == _ids(direct)

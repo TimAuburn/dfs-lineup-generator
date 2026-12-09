@@ -101,6 +101,7 @@ from src.optimizer import (
     games_from_pool,
     get_nfl_optimizer,
     optimize_game_scripts,
+    optimize_preference_shares,
     optimize_tiered_salaries,
     exposure_report_csv,
     player_exposure_table,
@@ -754,14 +755,34 @@ def _construction_controls(
         key=_preset_key(preset, "primary_game_max"),
         help="The defense counts toward this maximum. It is still not a pass catcher or a bring-back.",
     )
-    bring_back_wr1 = st.checkbox(
-        "Bring-back must be the opposing WR1 (highest salary)",
-        value=bool(preset_cfg.primary_bring_back_wr1),
-        disabled=not primary_stack,
-        key=_preset_key(preset, "primary_bring_back_wr1"),
+    # New keys on purpose. The old checkbox key primary_bring_back_wr1_{preset}
+    # stored a hard rule for every lineup. These percents default to 0, so a
+    # rerun does not turn that hard rule back on.
+    own_wr1_pct = st.number_input(
+        "Stack includes QB's own WR1 (% of lineups)",
+        min_value=0,
+        max_value=100,
+        value=int(round(float(preset_cfg.own_wr1_share) * 100)),
+        step=5,
+        key=_preset_key(preset, "own_wr1_pct"),
         help=(
-            "WR1 is the highest-salary wide receiver on the opposing team. "
-            "A salary tie counts, so every WR at that salary qualifies. "
+            "WR1 is the highest-salary wide receiver on the quarterback's team. "
+            "A salary tie counts. 0 applies this to no lineups. "
+            "40 means at least 40% of the lineups include that receiver. "
+            "This does not change a projection."
+        ),
+    )
+    bring_top_pct = st.number_input(
+        "Bring-back must be the opposing WR1 or RB1 (% of lineups)",
+        min_value=0,
+        max_value=100,
+        value=int(round(float(preset_cfg.bring_back_top_share) * 100)),
+        step=5,
+        disabled=not primary_stack,
+        key=_preset_key(preset, "bring_back_top_pct"),
+        help=(
+            "WR1 and RB1 are the highest-salary wide receiver and running back "
+            "on the opposing team. A salary tie counts. 0 applies this to no lineups. "
             "This uses DraftKings salary, not the projection."
         ),
     )
@@ -826,19 +847,73 @@ def _construction_controls(
         key=_preset_key(preset, "underdog_margin"),
         help="A team dog by exactly this many points loses its running backs. One point less does not.",
     )
+    ban_qb_window = st.checkbox(
+        "Avoid QBs favored by a point window",
+        value=bool(preset_cfg.ban_qb_favorite_window),
+        key=_preset_key(preset, "ban_qb_favorite_window"),
+        help=(
+            "Leave out quarterbacks whose team is favored by the low through high "
+            "points below, including both ends. A locked quarterback stays. "
+            "A missing spread does not remove anyone and is named in the report. "
+            "This does not change a projection."
+        ),
+    )
+    qb_low_col, qb_high_col = st.columns(2)
+    with qb_low_col:
+        qb_favorite_low = st.number_input(
+            "QB favorite low",
+            min_value=0.0,
+            max_value=30.0,
+            value=float(preset_cfg.qb_favorite_low),
+            step=0.5,
+            disabled=not ban_qb_window,
+            key=_preset_key(preset, "qb_favorite_low"),
+            help="Favored by exactly this many points is inside the window.",
+        )
+    with qb_high_col:
+        qb_favorite_high = st.number_input(
+            "QB favorite high",
+            min_value=0.0,
+            max_value=30.0,
+            value=float(preset_cfg.qb_favorite_high),
+            step=0.5,
+            disabled=not ban_qb_window,
+            key=_preset_key(preset, "qb_favorite_high"),
+            help="Favored by exactly this many points is inside the window. One point more is not.",
+        )
+    # value=None renders blank and means the cap is off. A stored number
+    # under this preset's own key is what a rerun keeps.
+    max_dst_salary = st.number_input(
+        "Max DST salary",
+        min_value=0,
+        max_value=10_000,
+        value=None if preset_cfg.max_dst_salary is None else int(preset_cfg.max_dst_salary),
+        step=100,
+        placeholder="Off",
+        key=_preset_key(preset, "max_dst_salary"),
+        help=(
+            "Blank turns the cap off. A DST over this salary is removed unless it "
+            "is locked, or the favorite RB + DST rule pairs it with a running back "
+            "from the same team. That exception is only for that pairing."
+        ),
+    )
     settings = _ConstructionSettings(
         primary_stack=bool(primary_stack),
         pass_catchers=int(pass_catchers),
         bring_backs=int(bring_backs),
         game_min=int(game_min),
         game_max=int(game_max),
-        bring_back_wr1=bool(bring_back_wr1),
+        bring_back_wr1=bool(preset_cfg.primary_bring_back_wr1),
         mini_stack=bool(mini_stack),
         mini_count=int(mini_count),
         rb_dst_favorite=bool(rb_dst),
         favorite_margin=float(favorite_margin),
         ban_underdog_rbs=bool(ban_dogs),
         underdog_margin=float(underdog_margin),
+        ban_qb_favorite_window=bool(ban_qb_window),
+        qb_favorite_low=float(qb_favorite_low),
+        qb_favorite_high=float(qb_favorite_high),
+        max_dst_salary=None if max_dst_salary is None else int(max_dst_salary),
     )
     for message in construction_problem_messages(settings):
         st.warning(message)
@@ -849,12 +924,18 @@ def _construction_controls(
         "primary_game_min": settings.game_min,
         "primary_game_max": settings.game_max,
         "primary_bring_back_wr1": settings.bring_back_wr1,
+        "own_wr1_share": float(own_wr1_pct) / 100.0,
+        "bring_back_top_share": float(bring_top_pct) / 100.0,
         "mini_stack": settings.mini_stack,
         "mini_stack_count": settings.mini_count,
         "rb_dst_favorite": settings.rb_dst_favorite,
         "favorite_margin": settings.favorite_margin,
         "ban_underdog_rbs": settings.ban_underdog_rbs,
         "underdog_margin": settings.underdog_margin,
+        "ban_qb_favorite_window": settings.ban_qb_favorite_window,
+        "qb_favorite_low": settings.qb_favorite_low,
+        "qb_favorite_high": settings.qb_favorite_high,
+        "max_dst_salary": settings.max_dst_salary,
     }
     changed: List[str] = []
     if settings.primary_stack != bool(preset_cfg.primary_stack):
@@ -864,7 +945,6 @@ def _construction_controls(
         or settings.bring_backs != int(preset_cfg.primary_bring_backs)
         or settings.game_min != int(preset_cfg.primary_game_min)
         or settings.game_max != int(preset_cfg.primary_game_max)
-        or settings.bring_back_wr1 != bool(preset_cfg.primary_bring_back_wr1)
     ):
         changed.append("Primary stack")
     if settings.mini_stack != bool(preset_cfg.mini_stack):
@@ -879,6 +959,24 @@ def _construction_controls(
         changed.append("Underdog RB restriction")
     elif settings.ban_underdog_rbs and float(settings.underdog_margin) != float(preset_cfg.underdog_margin):
         changed.append("Underdog RB restriction")
+    if settings.ban_qb_favorite_window != bool(preset_cfg.ban_qb_favorite_window):
+        changed.append("QB favorite window")
+    elif settings.ban_qb_favorite_window and (
+        float(settings.qb_favorite_low) != float(preset_cfg.qb_favorite_low)
+        or float(settings.qb_favorite_high) != float(preset_cfg.qb_favorite_high)
+    ):
+        changed.append("QB favorite window")
+    preset_dst = preset_cfg.max_dst_salary
+    if (settings.max_dst_salary is None) != (preset_dst is None) or (
+        settings.max_dst_salary is not None
+        and preset_dst is not None
+        and int(settings.max_dst_salary) != int(preset_dst)
+    ):
+        changed.append("Max DST salary")
+    if int(own_wr1_pct) != int(round(float(preset_cfg.own_wr1_share) * 100)):
+        changed.append("QB's own WR1")
+    if int(bring_top_pct) != int(round(float(preset_cfg.bring_back_top_share) * 100)):
+        changed.append("Bring-back WR1 or RB1")
     return overrides, changed
 
 
@@ -1474,6 +1572,14 @@ def _construction_settings_from_overrides(overrides: Dict[str, Any]) -> _Constru
         favorite_margin=float(overrides["favorite_margin"]),
         ban_underdog_rbs=bool(overrides["ban_underdog_rbs"]),
         underdog_margin=float(overrides["underdog_margin"]),
+        ban_qb_favorite_window=bool(overrides.get("ban_qb_favorite_window", False)),
+        qb_favorite_low=float(overrides.get("qb_favorite_low", 7.0)),
+        qb_favorite_high=float(overrides.get("qb_favorite_high", 9.5)),
+        max_dst_salary=(
+            None
+            if overrides.get("max_dst_salary") is None
+            else int(overrides.get("max_dst_salary"))
+        ),
     )
 
 
@@ -1522,6 +1628,17 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
         optimizer.favorite_margin = float(overrides["favorite_margin"])
         optimizer.ban_underdog_rbs = bool(overrides["ban_underdog_rbs"])
         optimizer.underdog_margin = float(overrides["underdog_margin"])
+        optimizer.ban_qb_favorite_window = bool(overrides.get("ban_qb_favorite_window", False))
+        optimizer.qb_favorite_low = float(overrides.get("qb_favorite_low", 7.0))
+        optimizer.qb_favorite_high = float(overrides.get("qb_favorite_high", 9.5))
+        dst_cap = overrides.get("max_dst_salary", None)
+        optimizer.max_dst_salary = None if dst_cap is None else int(dst_cap)
+        optimizer.own_wr1_share = float(overrides.get("own_wr1_share", 0.0) or 0.0)
+        optimizer.bring_back_top_share = float(
+            overrides.get("bring_back_top_share", 0.0) or 0.0
+        )
+        optimizer.own_wr1 = False
+        optimizer.bring_back_top = False
 
     if "min_salary_cap" in overrides and hasattr(optimizer, "configure_showdown_rules"):
         optimizer.configure_showdown_rules(
@@ -2894,6 +3011,20 @@ if generate:
                     f"Set them to {int(lineup_count)}."
                 )
             generated = optimize_game_scripts(optimizer, game_script_buckets)
+        elif float(strategy_overrides.get("own_wr1_share") or 0) > 0 or float(
+            strategy_overrides.get("bring_back_top_share") or 0
+        ) > 0:
+            generated = optimize_preference_shares(
+                optimizer,
+                int(lineup_count),
+                own_wr1_share=float(strategy_overrides.get("own_wr1_share") or 0),
+                bring_back_share=float(strategy_overrides.get("bring_back_top_share") or 0),
+                tiered=bool(enable_tiered_salary),
+                leave_money_ratio=float(leave_money_pct) / 100.0,
+                standard_cap=DK_SALARY_CAP,
+                discount_cap=int(discount_cap),
+                discount_floor=int(discount_floor),
+            )
         elif enable_tiered_salary:
             generated = optimize_tiered_salaries(
                 optimizer,

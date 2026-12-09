@@ -32,14 +32,27 @@ from .cash_rules import (
 )
 from .identity import install_person_uniqueness
 from .lineup_rules import (
+    OWNERSHIP_CAP_NOT_APPLIED,
+    OWNERSHIP_COVERAGE_MIN,
+    partial_ownership_message,
     ConstructionSettings,
+    defenses_over_salary,
     dropped_rule_message,
+    dst_cap_leaves_a_defense,
+    dst_salary_drop_message,
+    exempt_favorite_dst_ids,
     install_construction_rule,
+    lineup_bring_back_is_wr1_or_rb1,
+    lineup_includes_own_wr1,
     normalize_spreads,
     plan_construction,
+    quarterbacks_in_favorite_window,
     report_from_messages,
+    share_shortfall_message,
     underdog_running_backs,
     verify_lineups,
+    RULE_BRING_TOP,
+    RULE_OWN_WR1,
 )
 from .names import player_person_key
 from .parser import drop_inactive_players, is_inactive_injury, parse_dk_csv
@@ -494,6 +507,15 @@ def _teams_in_game(game: str) -> Tuple[str, str]:
     return parts[0].strip().upper(), parts[1].strip().upper()
 
 
+def _players_still_in_pool(optimizer, players: Sequence[Player]) -> List[Player]:
+    """Players that have not already been removed from this pydfs pool."""
+    removed = {
+        str(getattr(player, "id", ""))
+        for player in optimizer.player_pool.removed_players
+    }
+    return [player for player in players if str(player.id) not in removed]
+
+
 def _without_outside_quarterbacks(
     players: Sequence[Player], teams: Tuple[str, str]
 ) -> List[Player]:
@@ -546,6 +568,30 @@ def _is_locked(value: object) -> bool:
     except (TypeError, ValueError):
         pass
     return bool(value)
+
+
+def ownership_cap_plan(players: Sequence[object]) -> tuple[bool, Optional[str]]:
+    """Whether to apply the cumulative cap, and the report line if any.
+
+    No ownership at all leaves the cap off. Coverage above zero and under 90%
+    applies the cap to the players who have a number, which is what the solver
+    did before the warning existed. Coverage of 90% or more applies the cap
+    with no message. An empty pool applies nothing.
+    """
+    roster = list(players)
+    total = len(roster)
+    if total <= 0:
+        return False, None
+    owned = sum(
+        1
+        for player in roster
+        if getattr(player, "projected_ownership", None) is not None
+    )
+    if owned <= 0:
+        return False, OWNERSHIP_CAP_NOT_APPLIED
+    if owned / total < OWNERSHIP_COVERAGE_MIN:
+        return True, partial_ownership_message(owned, total)
+    return True, None
 
 
 def _ownership_fraction(raw: object) -> Optional[float]:
@@ -729,6 +775,7 @@ class BaseNFLOptimizer:
         self.exclude_inactive: bool = True
         # Player IDs the user forced into the lineup. Salary floors skip these.
         self.locked_player_ids: set[str] = set()
+        self._ownership_cap_note: Optional[str] = None
         # Set by a multi-batch portfolio (tiers or game scripts). None means
         # this generate() call is the whole exported set.
         self.portfolio_size: Optional[int] = None
@@ -875,11 +922,23 @@ class BaseNFLOptimizer:
         )
 
     def _apply_ownership_cap(self, optimizer) -> None:
-        """Cumulative ownership ≤ cap if ownership is present; otherwise no-op."""
+        """Cumulative ownership ≤ cap / roster size, when any ownership exists.
+
+        pydfs only counts players who have a number, which is the same rule as
+        before the warning. No ownership at all leaves the cap off and names
+        that. A partial pool still applies the cap and names the count.
+        Coverage of 90% or more applies the cap with no message.
+        """
+        self._ownership_cap_note = None
         if self.max_cumulative_ownership is None:
             return
-        owned = [p for p in optimizer.players if p.projected_ownership is not None]
-        if not owned:
+        pool = list(optimizer.player_pool.filtered_players)
+        if not pool:
+            return
+        apply, note = ownership_cap_plan(pool)
+        if note is not None:
+            self._ownership_cap_note = note
+        if not apply:
             return
         roster_size = len(self.roster_slots)
         # pydfs enforces average ownership ≤ max_projected_ownership.
@@ -1498,6 +1557,19 @@ class BaseNFLOptimizer:
             position_labels=self._min_position_labels,
         )
 
+    def _publish_ownership_note(self) -> None:
+        """Attach a skipped ownership cap to the report. Classic finalize does this itself."""
+        note = getattr(self, "_ownership_cap_note", None)
+        if not note:
+            return
+        existing = getattr(self, "last_construction_report", None)
+        messages = list(existing.messages) if existing is not None else []
+        if note in messages:
+            return
+        messages.append(note)
+        applied = existing.applied if existing is not None else ConstructionSettings()
+        self.last_construction_report = report_from_messages(messages, applied)
+
     def _finish_shortfall(self, frames: Sequence[pd.DataFrame], requested: int) -> None:
         if self._inside_portfolio:
             return
@@ -1705,6 +1777,14 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         self.favorite_margin: float = 7.0
         self.ban_underdog_rbs: bool = False
         self.underdog_margin: float = 7.0
+        self.ban_qb_favorite_window: bool = False
+        self.qb_favorite_low: float = 7.0
+        self.qb_favorite_high: float = 9.5
+        self.max_dst_salary: Optional[int] = None
+        self.own_wr1: bool = False
+        self.bring_back_top: bool = False
+        self.own_wr1_share: float = 0.0
+        self.bring_back_top_share: float = 0.0
         self.vegas_spreads: Dict[str, float] = {}
         self._construction_unmet: List[str] = []
         self._construction_dropped: set[str] = set()
@@ -1729,6 +1809,14 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             favorite_margin=float(self.favorite_margin),
             ban_underdog_rbs=bool(self.ban_underdog_rbs),
             underdog_margin=float(self.underdog_margin),
+            ban_qb_favorite_window=bool(self.ban_qb_favorite_window),
+            qb_favorite_low=float(self.qb_favorite_low),
+            qb_favorite_high=float(self.qb_favorite_high),
+            max_dst_salary=(
+                None if self.max_dst_salary is None else int(self.max_dst_salary)
+            ),
+            own_wr1=bool(self.own_wr1),
+            bring_back_top=bool(self.bring_back_top),
         )
 
     def _reset_construction_tracking(self) -> None:
@@ -1736,6 +1824,7 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         self._construction_dropped = set()
         self._construction_applied = ConstructionSettings()
         self.last_construction_report = None
+        self._ownership_cap_note = None
 
     def _apply_lineup_construction(
         self,
@@ -1756,6 +1845,14 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             settings = replace(settings, rb_dst_favorite=False)
         if "dogs" in skipped:
             settings = replace(settings, ban_underdog_rbs=False)
+        if "qb_window" in skipped:
+            settings = replace(settings, ban_qb_favorite_window=False)
+        if "dst_salary" in skipped:
+            settings = replace(settings, max_dst_salary=None)
+        if "own_wr1" in skipped:
+            settings = replace(settings, own_wr1=False)
+        if "bring_top" in skipped:
+            settings = replace(settings, bring_back_top=False)
         if not settings.any_enabled:
             self._construction_applied = settings
             return
@@ -1765,6 +1862,7 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             self.vegas_spreads,
             self.locked_player_ids,
         )
+        active = _players_still_in_pool(optimizer, players)
         if plan.applied.ban_underdog_rbs:
             for player in underdog_running_backs(
                 players,
@@ -1773,7 +1871,44 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
                 self.locked_player_ids,
             ):
                 optimizer.player_pool.remove_player(player)
-        install_construction_rule(optimizer, plan.applied, self.vegas_spreads)
+        applied = plan.applied
+        if applied.ban_qb_favorite_window:
+            for player in quarterbacks_in_favorite_window(
+                active,
+                self.vegas_spreads,
+                applied.qb_favorite_low,
+                applied.qb_favorite_high,
+                self.locked_player_ids,
+            ):
+                optimizer.player_pool.remove_player(player)
+        if applied.max_dst_salary is not None:
+            # The favorite rule already forces a same-team RB whenever this DST
+            # is rostered, so leaving the DST in the pool exempts it only in
+            # that pairing. Every other over-cap DST is removed.
+            exempt = (
+                exempt_favorite_dst_ids(active, self.vegas_spreads, applied.favorite_margin)
+                if applied.rb_dst_favorite
+                else set()
+            )
+            if not dst_cap_leaves_a_defense(
+                active, int(applied.max_dst_salary), self.locked_player_ids, exempt
+            ):
+                if record:
+                    self._construction_unmet.append(
+                        dst_salary_drop_message(int(applied.max_dst_salary))
+                    )
+                    self._construction_dropped.add("dst_salary")
+                applied = replace(applied, max_dst_salary=None)
+            else:
+                for player in defenses_over_salary(
+                    active,
+                    int(applied.max_dst_salary),
+                    self.locked_player_ids,
+                    exempt,
+                ):
+                    optimizer.player_pool.remove_player(player)
+        install_construction_rule(optimizer, applied, self.vegas_spreads)
+        plan = replace(plan, applied=applied)
         self._construction_applied = plan.applied
         if record:
             self._construction_unmet.extend(plan.messages)
@@ -1789,6 +1924,14 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             applied = replace(applied, rb_dst_favorite=False)
         if "dogs" in self._construction_dropped:
             applied = replace(applied, ban_underdog_rbs=False)
+        if "qb_window" in self._construction_dropped:
+            applied = replace(applied, ban_qb_favorite_window=False)
+        if "dst_salary" in self._construction_dropped:
+            applied = replace(applied, max_dst_salary=None)
+        if "own_wr1" in self._construction_dropped:
+            applied = replace(applied, own_wr1=False)
+        if "bring_top" in self._construction_dropped:
+            applied = replace(applied, bring_back_top=False)
         extras = verify_lineups(
             frames,
             applied,
@@ -1796,8 +1939,12 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             spreads=self.vegas_spreads,
             locked_ids=self.locked_player_ids,
         )
+        notes = []
+        ownership = getattr(self, "_ownership_cap_note", None)
+        if ownership:
+            notes.append(ownership)
         self.last_construction_report = report_from_messages(
-            [*self._construction_unmet, *extras],
+            [*self._construction_unmet, *extras, *notes],
             applied,
         )
 
@@ -1823,8 +1970,21 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         requested = self.construction_settings()
         if not requested.any_enabled:
             return None
-        order = ("primary", "mini", "favorite", "dogs")
+        order = (
+            "own_wr1",
+            "bring_top",
+            "qb_window",
+            "dst_salary",
+            "primary",
+            "mini",
+            "favorite",
+            "dogs",
+        )
         enabled = {
+            "own_wr1": requested.own_wr1,
+            "bring_top": requested.bring_back_top,
+            "qb_window": requested.ban_qb_favorite_window,
+            "dst_salary": requested.max_dst_salary is not None,
             "primary": requested.primary_stack,
             "mini": requested.mini_stack,
             "favorite": requested.rb_dst_favorite,
@@ -3521,6 +3681,8 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
             self.last_shortfall = None
             self.portfolio_size = count
             self._reset_min_tracking()
+            self._ownership_cap_note = None
+            self.last_construction_report = None
         cause = self._showdown_pre_solve_cause()
         if cause:
             message = self._remember_rule_shortfall(count, 0, cause)
@@ -3565,6 +3727,7 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
         if getattr(self, "_capacity_probe", False):
             return frames
         self._finish_shortfall(frames, count)
+        self._publish_ownership_note()
         if len(frames) < count:
             diagnostic = self.last_shortfall
             if self._inside_portfolio:
@@ -3766,6 +3929,205 @@ def optimize_tiered_salaries(
     return lineups
 
 
+def _preference_groups(
+    total: int,
+    own_n: int,
+    bring_n: int,
+    *,
+    tiered: bool,
+    leave_money_ratio: float,
+) -> List[dict]:
+    """Salary tier and preference flag for each lineup, grouped into batches.
+
+    Constrained lineups come first so the share is claimed before exposure
+    fills the rest of the portfolio. Salary tiers keep the same counts
+    ``tiered_lineup_counts`` would use for the whole set.
+    """
+    total = int(total)
+    if tiered:
+        standard_n, discount_n = tiered_lineup_counts(total, leave_money_ratio)
+        tiers = ["standard"] * standard_n + ["discount"] * discount_n
+    else:
+        tiers = ["open"] * total
+    own = [False] * total
+    bring = [False] * total
+    overlap = max(0, int(own_n) + int(bring_n) - total)
+    index = 0
+    for _ in range(overlap):
+        own[index] = True
+        bring[index] = True
+        index += 1
+    for _ in range(int(own_n) - overlap):
+        own[index] = True
+        index += 1
+    for _ in range(int(bring_n) - overlap):
+        bring[index] = True
+        index += 1
+    groups: List[dict] = []
+    for tier, want_own, want_bring in zip(tiers, own, bring):
+        if (
+            groups
+            and groups[-1]["tier"] == tier
+            and groups[-1]["own"] == want_own
+            and groups[-1]["bring"] == want_bring
+        ):
+            groups[-1]["count"] += 1
+        else:
+            groups.append(
+                {"tier": tier, "own": want_own, "bring": want_bring, "count": 1}
+            )
+    return groups
+
+
+def optimize_preference_shares(
+    optimizer: "NFLClassicOptimizer",
+    total_n: int,
+    *,
+    own_wr1_share: float = 0.0,
+    bring_back_share: float = 0.0,
+    tiered: bool = False,
+    leave_money_ratio: float = 0.4,
+    standard_cap: int = DK_SALARY_CAP,
+    discount_cap: int = 49_500,
+    discount_floor: int = 48_000,
+) -> List[pd.DataFrame]:
+    """Build lineups in batches, the same way tiered salary does.
+
+    A share of 0 leaves that preference off and, when both shares are 0,
+    calls the existing single-solve or tiered path. A positive share solves
+    that many lineups with the preference on, then fills the rest without it.
+    A batch that comes up short is filled without the preference, and the
+    construction report names the gap. Player exposure and team-stack caps
+    still use the full portfolio size.
+    """
+    total_n = int(total_n)
+    own_share = max(0.0, float(own_wr1_share))
+    bring_share = max(0.0, float(bring_back_share))
+    if own_share <= 0.0 and bring_share <= 0.0:
+        if tiered:
+            return optimize_tiered_salaries(
+                optimizer,
+                total_n,
+                leave_money_ratio=leave_money_ratio,
+                standard_cap=standard_cap,
+                discount_cap=discount_cap,
+                discount_floor=discount_floor,
+            )
+        return list(optimizer.generate_lineups(total_n))
+
+    own_n = appearances_needed(own_share, total_n)
+    bring_n = appearances_needed(bring_share, total_n)
+    groups = _preference_groups(
+        total_n,
+        own_n,
+        bring_n,
+        tiered=bool(tiered),
+        leave_money_ratio=float(leave_money_ratio),
+    )
+    previous_min = optimizer.min_salary_cap
+    previous_max = optimizer.max_salary_cap
+    previous_size = getattr(optimizer, "portfolio_size", None)
+    previous_lineups = getattr(optimizer, "portfolio_lineups", None)
+    previous_inside = getattr(optimizer, "_inside_portfolio", False)
+    previous_own = bool(getattr(optimizer, "own_wr1", False))
+    previous_bring = bool(getattr(optimizer, "bring_back_top", False))
+    lineups: List[pd.DataFrame] = []
+    backfill: List[tuple] = []
+    optimizer._inside_portfolio = True
+    optimizer.portfolio_size = int(total_n)
+    optimizer.last_shortfall = None
+    optimizer._tier_rule_causes = []
+    reset_min = getattr(optimizer, "_reset_min_tracking", None)
+    if reset_min is not None:
+        reset_min()
+    reset_rules = getattr(optimizer, "_reset_construction_tracking", None)
+    if reset_rules is not None:
+        reset_rules()
+
+    def _apply_tier(tier: str) -> None:
+        if tier == "standard":
+            optimizer.set_max_salary_cap(int(standard_cap))
+            optimizer.set_min_salary_cap(STANDARD_TIER_FLOOR)
+        elif tier == "discount":
+            optimizer.set_max_salary_cap(int(discount_cap))
+            optimizer.set_min_salary_cap(int(discount_floor))
+        else:
+            optimizer.set_min_salary_cap(previous_min)
+            optimizer.set_max_salary_cap(previous_max)
+
+    try:
+        for group in groups:
+            if int(group["count"]) < 1:
+                continue
+            optimizer.own_wr1 = bool(group["own"])
+            optimizer.bring_back_top = bool(group["bring"])
+            _apply_tier(str(group["tier"]))
+            optimizer.portfolio_lineups = list(lineups)
+            built = list(optimizer.generate_lineups(int(group["count"])))
+            lineups.extend(built)
+            missed = int(group["count"]) - len(built)
+            if missed and (group["own"] or group["bring"]):
+                backfill.append((str(group["tier"]), missed))
+        for tier, missed in backfill:
+            optimizer.own_wr1 = False
+            optimizer.bring_back_top = False
+            _apply_tier(tier)
+            optimizer.portfolio_lineups = list(lineups)
+            lineups.extend(optimizer.generate_lineups(int(missed)))
+        if len(lineups) < int(total_n):
+            diagnostic = optimizer.explain_lineup_shortfall(lineups, total_n)
+            causes = list(dict.fromkeys(getattr(optimizer, "_tier_rule_causes", None) or []))
+            remember = getattr(optimizer, "_remember_rule_shortfall", None)
+            if causes and remember is not None:
+                cause = causes[0] if len(causes) == 1 else " ".join(causes)
+                remember(int(total_n), len(lineups), cause, diagnostic)
+            else:
+                optimizer.last_shortfall = diagnostic
+        else:
+            optimizer.last_shortfall = None
+        finalize_min = getattr(optimizer, "_finalize_min_report", None)
+        if finalize_min is not None:
+            finalize_min(lineups, total_n)
+        finalize_rules = getattr(optimizer, "_finalize_construction_report", None)
+        if finalize_rules is not None:
+            finalize_rules(lineups)
+        pool = getattr(optimizer, "last_projected_frame", None)
+        if pool is None:
+            pool = getattr(optimizer, "_player_df", None)
+        extra: List[str] = []
+        if own_n:
+            got = sum(1 for lineup in lineups if lineup_includes_own_wr1(lineup, pool))
+            if got < own_n:
+                extra.append(share_shortfall_message(RULE_OWN_WR1, got, own_n, len(lineups)))
+        if bring_n:
+            got = sum(
+                1 for lineup in lineups if lineup_bring_back_is_wr1_or_rb1(lineup, pool)
+            )
+            if got < bring_n:
+                extra.append(
+                    share_shortfall_message(RULE_BRING_TOP, got, bring_n, len(lineups))
+                )
+        if extra:
+            report = optimizer.last_construction_report
+            prior = list(report.messages) if report is not None else []
+            applied = (
+                report.applied if report is not None else optimizer._construction_applied
+            )
+            optimizer.last_construction_report = report_from_messages(
+                [*prior, *extra],
+                applied,
+            )
+    finally:
+        optimizer.own_wr1 = previous_own
+        optimizer.bring_back_top = previous_bring
+        optimizer._inside_portfolio = previous_inside
+        optimizer.portfolio_size = previous_size
+        optimizer.portfolio_lineups = previous_lineups
+        optimizer.set_min_salary_cap(previous_min)
+        optimizer.set_max_salary_cap(previous_max)
+    return lineups
+
+
 _GAME_SCRIPT_FIELDS = (
     "min_salary_cap",
     "max_salary_cap",
@@ -3783,6 +4145,10 @@ _GAME_SCRIPT_FIELDS = (
     "rb_dst_favorite",
     "ban_underdog_rbs",
     "primary_bring_back_wr1",
+    "ban_qb_favorite_window",
+    "max_dst_salary",
+    "own_wr1",
+    "bring_back_top",
 )
 
 
@@ -3828,6 +4194,10 @@ def optimize_game_scripts(
         optimizer.rb_dst_favorite = False
         optimizer.ban_underdog_rbs = False
         optimizer.primary_bring_back_wr1 = False
+        optimizer.ban_qb_favorite_window = False
+        optimizer.max_dst_salary = None
+        optimizer.own_wr1 = False
+        optimizer.bring_back_top = False
         optimizer.require_wr_in_stack = False
         optimizer.slate_aware_gpp = False
         optimizer.flex_positions = GAME_SCRIPT_FLEX

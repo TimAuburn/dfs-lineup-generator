@@ -41,6 +41,23 @@ RULE_PRIMARY = "Primary stack"
 RULE_MINI = "Secondary mini-stack"
 RULE_FAVORITE = "RB + own DST"
 RULE_DOG = "Underdog RB restriction"
+RULE_QB_WINDOW = "QB favorite window"
+RULE_DST_SALARY = "Max DST salary"
+RULE_OWN_WR1 = "Stack includes QB's own WR1"
+RULE_BRING_TOP = "Bring-back WR1 or RB1"
+# Exact report text. No numbers at all leaves the cap off. A thinner pool still
+# applies the cap and names the count.
+OWNERSHIP_CAP_NOT_APPLIED = "Ownership cap not applied: no ownership data"
+OWNERSHIP_COVERAGE_MIN = 0.90
+
+
+def partial_ownership_message(owned: int, total: int) -> str:
+    """Warning when the cap is on and only some of the pool has ownership."""
+    return (
+        f"Ownership cap applied to {int(owned)} of {int(total)} players "
+        "(partial ownership data)"
+    )
+QB_WINDOW_NOT_APPLIED = "QB favorite window not applied: no spreads"
 
 
 @dataclass(frozen=True)
@@ -59,6 +76,15 @@ class ConstructionSettings:
     favorite_margin: float = 7.0
     ban_underdog_rbs: bool = False
     underdog_margin: float = 7.0
+    # Drop unlocked QBs favored by this inclusive point window. A pool filter.
+    ban_qb_favorite_window: bool = False
+    qb_favorite_low: float = 7.0
+    qb_favorite_high: float = 9.5
+    # None leaves every DST salary eligible. Locked DSTs stay either way.
+    max_dst_salary: Optional[int] = None
+    # Batch flags. The portfolio share turns these on for some lineups only.
+    own_wr1: bool = False
+    bring_back_top: bool = False
 
     @property
     def any_enabled(self) -> bool:
@@ -67,6 +93,10 @@ class ConstructionSettings:
             or self.mini_stack
             or self.rb_dst_favorite
             or self.ban_underdog_rbs
+            or self.ban_qb_favorite_window
+            or self.max_dst_salary is not None
+            or self.own_wr1
+            or self.bring_back_top
         )
 
 
@@ -114,6 +144,10 @@ class LineupAssessment:
     mini_text: str
     favorite_text: str
     dog_text: str
+    qb_window_text: str = "Off"
+    dst_salary_text: str = "Off"
+    own_wr1_text: str = "Off"
+    bring_top_text: str = "Off"
 
 
 def team_code(team: object) -> str:
@@ -223,6 +257,24 @@ def team_is_underdog(
     if spread is None:
         return False
     return spread >= float(margin)
+
+
+def team_favored_between(
+    spreads: Optional[Mapping[str, object]],
+    team: object,
+    low: float,
+    high: float,
+) -> bool:
+    """True when the team is favored by ``low`` through ``high`` points, inclusive.
+
+    The stored spread is the team's own line, negative for the favorite.
+    Favored by 7 is spread -7. ``team_is_favorite`` is the low end. A missing
+    spread is outside the window, and so is a low end above the high end.
+    """
+    spread = spread_for(spreads, team)
+    if spread is None or float(low) > float(high):
+        return False
+    return team_is_favorite(spreads, team, low) and spread >= -float(high)
 
 
 def normalize_spreads(lines: Optional[Mapping[str, object]]) -> dict[str, float]:
@@ -338,6 +390,16 @@ def construction_problem_messages(settings: ConstructionSettings) -> tuple[str, 
                     "WR1 is the highest-salary wide receiver on the opposing team.",
                 )
             )
+    if settings.ban_qb_favorite_window and float(settings.qb_favorite_low) > float(
+        settings.qb_favorite_high
+    ):
+        messages.append(
+            _unmet(
+                RULE_QB_WINDOW,
+                f"The low end ({points_label(settings.qb_favorite_low)}) is above the high end "
+                f"({points_label(settings.qb_favorite_high)}).",
+            )
+        )
     if settings.mini_stack and not 0 <= int(settings.mini_count) <= 2:
         messages.append(
             _unmet(RULE_MINI, "The extra same-game stack count has to be from 0 to 2.")
@@ -369,6 +431,7 @@ def _disable_for_messages(
     primary = settings.primary_stack
     mini = settings.mini_stack
     wr1 = settings.bring_back_wr1
+    window = settings.ban_qb_favorite_window
     for message in messages:
         if message.startswith(f"Unmet lineup rule: {RULE_PRIMARY}."):
             # The WR1 knob can be illegal on its own. The stack itself still stands.
@@ -379,6 +442,8 @@ def _disable_for_messages(
                 wr1 = False
         elif message.startswith(f"Unmet lineup rule: {RULE_MINI}."):
             mini = False
+        elif message.startswith(f"Unmet lineup rule: {RULE_QB_WINDOW}."):
+            window = False
     if wr1 and int(settings.bring_backs) < 1:
         wr1 = False
     return replace(
@@ -386,6 +451,7 @@ def _disable_for_messages(
         primary_stack=primary,
         mini_stack=mini,
         bring_back_wr1=wr1 and primary,
+        ban_qb_favorite_window=window,
     )
 
 
@@ -435,18 +501,27 @@ def _athlete_from_player(player: object) -> _Athlete:
     )
 
 
+def _top_salary_ids(
+    players: Sequence[_Athlete],
+    team: Optional[str],
+    include,
+) -> set[str]:
+    if not team:
+        return set()
+    matched = [player for player in players if player.team == team and include(player.positions)]
+    if not matched:
+        return set()
+    top = max(player.salary for player in matched)
+    return {player.id for player in matched if player.salary == top}
+
+
 def _wr1_ids(players: Sequence[_Athlete], opponent: Optional[str]) -> set[str]:
-    if not opponent:
-        return set()
-    receivers = [
-        player
-        for player in players
-        if player.team == opponent and is_wide_receiver(player.positions)
-    ]
-    if not receivers:
-        return set()
-    top = max(player.salary for player in receivers)
-    return {player.id for player in receivers if player.salary == top}
+    return _top_salary_ids(players, opponent, is_wide_receiver)
+
+
+def _rb1_ids(players: Sequence[_Athlete], team: Optional[str]) -> set[str]:
+    """Highest-salary running back on ``team``. A salary tie counts."""
+    return _top_salary_ids(players, team, is_running_back)
 
 
 def _primary_pieces(
@@ -569,6 +644,22 @@ def plan_construction(
         )
         applied = replace(applied, rb_dst_favorite=False)
         dropped.add("favorite")
+    if applied.ban_qb_favorite_window and not _spreads_cover(spreads, roster):
+        messages.append(QB_WINDOW_NOT_APPLIED)
+        applied = replace(applied, ban_qb_favorite_window=False)
+        dropped.add("qb_window")
+    if applied.max_dst_salary is not None:
+        exempt = (
+            exempt_favorite_dst_ids(roster, spreads, applied.favorite_margin)
+            if applied.rb_dst_favorite
+            else set()
+        )
+        if not dst_cap_leaves_a_defense(
+            roster, int(applied.max_dst_salary), locked, exempt
+        ):
+            messages.append(dst_salary_drop_message(int(applied.max_dst_salary)))
+            applied = replace(applied, max_dst_salary=None)
+            dropped.add("dst_salary")
     return ConstructionPlan(
         requested=settings,
         applied=applied,
@@ -603,6 +694,113 @@ def underdog_running_backs(
         if team_is_underdog(spreads, athlete.team, margin):
             banned.append(player)
     return banned
+
+
+def _spreads_cover(
+    spreads: Optional[Mapping[str, object]],
+    players: Sequence[object],
+) -> bool:
+    """True when at least one of these players has a numeric team spread."""
+    if not spreads:
+        return False
+    for player in players:
+        if spread_for(spreads, _as_athlete(player).team) is not None:
+            return True
+    return False
+
+
+def quarterbacks_in_favorite_window(
+    players: Sequence[object],
+    spreads: Optional[Mapping[str, object]],
+    low: float,
+    high: float,
+    locked_ids: Optional[Iterable[str]] = None,
+) -> list[object]:
+    """Unlocked quarterbacks favored by ``low`` through ``high``, inclusive.
+
+    The returned objects are the same objects that were passed in. Projections
+    are not edited. A missing spread does not put a quarterback in the window.
+    """
+    locked = {str(player_id) for player_id in (locked_ids or [])}
+    banned = []
+    for player in players:
+        athlete = _as_athlete(player)
+        if athlete.id in locked or "QB" not in athlete.positions or is_defense(athlete.positions):
+            continue
+        if team_favored_between(spreads, athlete.team, low, high):
+            banned.append(player)
+    return banned
+
+
+def exempt_favorite_dst_ids(
+    players: Sequence[object],
+    spreads: Optional[Mapping[str, object]],
+    margin: float,
+) -> set[str]:
+    """Defenses the favorite rule can pair with a same-team running back.
+
+    Those defenses stay in the pool when a salary cap would otherwise remove
+    them. The favorite constraint forces the running back into any lineup that
+    uses the defense, so the salary exception holds only for that pairing.
+    """
+    athletes = [_as_athlete(player) for player in players]
+    backs = {player.team for player in athletes if is_running_back(player.positions)}
+    exempt: set[str] = set()
+    for player in athletes:
+        if not is_defense(player.positions) or player.team not in backs:
+            continue
+        if team_is_favorite(spreads, player.team, margin):
+            exempt.add(player.id)
+    return exempt
+
+
+def defenses_over_salary(
+    players: Sequence[object],
+    cap: int,
+    locked_ids: Optional[Iterable[str]] = None,
+    exempt_ids: Optional[Iterable[str]] = None,
+) -> list[object]:
+    """Defenses priced above ``cap``. Locked and exempt ids stay in the pool."""
+    locked = {str(player_id) for player_id in (locked_ids or [])}
+    exempt = {str(player_id) for player_id in (exempt_ids or [])}
+    limit = int(cap)
+    banned = []
+    for player in players:
+        athlete = _as_athlete(player)
+        if not is_defense(athlete.positions):
+            continue
+        if athlete.id in locked or athlete.id in exempt or athlete.salary <= limit:
+            continue
+        banned.append(player)
+    return banned
+
+
+def dst_cap_leaves_a_defense(
+    players: Sequence[object],
+    cap: int,
+    locked_ids: Optional[Iterable[str]] = None,
+    exempt_ids: Optional[Iterable[str]] = None,
+) -> bool:
+    """False when the cap would remove every defense that is actually in the pool."""
+    locked = {str(player_id) for player_id in (locked_ids or [])}
+    exempt = {str(player_id) for player_id in (exempt_ids or [])}
+    limit = int(cap)
+    saw_defense = False
+    for player in players:
+        athlete = _as_athlete(player)
+        if not is_defense(athlete.positions):
+            continue
+        saw_defense = True
+        if athlete.id in locked or athlete.id in exempt or athlete.salary <= limit:
+            return True
+    return not saw_defense
+
+
+def dst_salary_drop_message(cap: int) -> str:
+    return _unmet(
+        RULE_DST_SALARY,
+        f"No DST is at or under ${int(cap):,}, so the cap was not applied.",
+    )
 
 
 def _athletes_from_frames(
@@ -750,6 +948,34 @@ def assess_lineup(
             roster, spreads, settings.underdog_margin, locked
         )
         failures.extend(dog_failures)
+    qb_window_text = "Off"
+    if settings.ban_qb_favorite_window:
+        qb_window_text, window_failures = _qb_window_status(
+            roster,
+            spreads,
+            settings.qb_favorite_low,
+            settings.qb_favorite_high,
+            locked,
+        )
+        failures.extend(window_failures)
+    dst_salary_text = "Off"
+    if settings.max_dst_salary is not None:
+        dst_salary_text, salary_failures = _dst_salary_status(
+            roster,
+            int(settings.max_dst_salary),
+            spreads,
+            settings,
+            locked,
+        )
+        failures.extend(salary_failures)
+    own_wr1_text = "Off"
+    if settings.own_wr1:
+        own_wr1_text, own_failures = _own_wr1_status(roster, pool_players)
+        failures.extend(own_failures)
+    bring_top_text = "Off"
+    if settings.bring_back_top:
+        bring_top_text, bring_top_failures = _bring_top_status(roster, pool_players)
+        failures.extend(bring_top_failures)
     return LineupAssessment(
         failures=tuple(failures),
         game_players=game_players,
@@ -760,6 +986,10 @@ def assess_lineup(
         mini_text=mini_text,
         favorite_text=favorite_text,
         dog_text=dog_text,
+        qb_window_text=qb_window_text,
+        dst_salary_text=dst_salary_text,
+        own_wr1_text=own_wr1_text,
+        bring_top_text=bring_top_text,
     )
 
 
@@ -833,6 +1063,136 @@ def _dog_status(
     ]
 
 
+def _qb_window_status(
+    roster: Sequence[_Athlete],
+    spreads: Optional[Mapping[str, object]],
+    low: float,
+    high: float,
+    locked: set[str],
+) -> tuple[str, list[str]]:
+    banned = [
+        player
+        for player in roster
+        if "QB" in player.positions
+        and not is_defense(player.positions)
+        and player.id not in locked
+        and team_favored_between(spreads, player.team, low, high)
+    ]
+    if not banned:
+        return "No quarterback in the window", []
+    names = ", ".join(player.name or player.team for player in banned)
+    return names, [
+        f"{names} is an unlocked quarterback favored by "
+        f"{points_label(low)}–{points_label(high)}, inside the favorite window"
+    ]
+
+
+def _dst_salary_status(
+    roster: Sequence[_Athlete],
+    cap: int,
+    spreads: Optional[Mapping[str, object]],
+    settings: ConstructionSettings,
+    locked: set[str],
+) -> tuple[str, list[str]]:
+    failures: list[str] = []
+    labels: list[str] = []
+    for defense in (player for player in roster if is_defense(player.positions)):
+        if defense.salary <= int(cap) or defense.id in locked:
+            labels.append(defense.team or defense.name)
+            continue
+        if _exempt_dst_pair(defense, roster, spreads, settings):
+            labels.append(f"{defense.team} exempt")
+            continue
+        labels.append(f"{defense.team} ${defense.salary}")
+        failures.append(
+            f"{defense.team} DST salary ${defense.salary:,} is over the ${int(cap):,} cap"
+        )
+    if not labels:
+        return "No DST", ["no defense"]
+    return ", ".join(labels), failures
+
+
+def _exempt_dst_pair(
+    defense: _Athlete,
+    roster: Sequence[_Athlete],
+    spreads: Optional[Mapping[str, object]],
+    settings: ConstructionSettings,
+) -> bool:
+    """The favorite rule's RB + own DST pairing is the only salary-cap exception."""
+    if not settings.rb_dst_favorite:
+        return False
+    paired = any(
+        player.team == defense.team and is_running_back(player.positions) for player in roster
+    )
+    return paired and team_is_favorite(spreads, defense.team, settings.favorite_margin)
+
+
+def _own_wr1_status(
+    roster: Sequence[_Athlete],
+    pool_players: Sequence[_Athlete],
+) -> tuple[str, list[str]]:
+    quarterbacks = [
+        player for player in roster if "QB" in player.positions and not is_defense(player.positions)
+    ]
+    if not quarterbacks:
+        return "No quarterback", ["stack does not include the quarterback's own WR1"]
+    wr1 = _wr1_ids(pool_players, quarterbacks[0].team)
+    names = [player.name or player.team for player in roster if player.id in wr1]
+    if names:
+        return ", ".join(names), []
+    return "Missing", ["stack does not include the quarterback's own WR1"]
+
+
+def _bring_top_status(
+    roster: Sequence[_Athlete],
+    pool_players: Sequence[_Athlete],
+) -> tuple[str, list[str]]:
+    quarterbacks = [
+        player for player in roster if "QB" in player.positions and not is_defense(player.positions)
+    ]
+    if not quarterbacks or quarterbacks[0].opponent is None:
+        return "No opposing team", ["bring-back is not the opposing WR1 or RB1"]
+    quarterback = quarterbacks[0]
+    targets = _wr1_ids(pool_players, quarterback.opponent) | _rb1_ids(
+        pool_players, quarterback.opponent
+    )
+    names = [
+        player.name or player.team
+        for player in roster
+        if player.id in targets and player.team == quarterback.opponent and is_bring_back(player.positions)
+    ]
+    if names:
+        return ", ".join(names), []
+    return "Missing", ["bring-back is not the opposing WR1 or RB1"]
+
+
+def lineup_includes_own_wr1(lineup: pd.DataFrame, pool: Optional[pd.DataFrame]) -> bool:
+    """True when the lineup rosters the quarterback's highest-salary wide receiver."""
+    roster = _athletes_from_frames(lineup, pool)
+    pool_players = _pool_athletes(pool) or roster
+    text, failures = _own_wr1_status(roster, pool_players)
+    return text != "Off" and not failures
+
+
+def lineup_bring_back_is_wr1_or_rb1(
+    lineup: pd.DataFrame,
+    pool: Optional[pd.DataFrame],
+) -> bool:
+    """True when a bring-back is the opposing team's highest-salary WR or RB."""
+    roster = _athletes_from_frames(lineup, pool)
+    pool_players = _pool_athletes(pool) or roster
+    text, failures = _bring_top_status(roster, pool_players)
+    return text != "Off" and not failures
+
+
+def share_shortfall_message(rule: str, got: int, requested: int, total: int) -> str:
+    """Name a portfolio share the built lineups did not reach."""
+    return (
+        f"Unmet lineup rule: {rule}. "
+        f"{int(got)} of {int(total)} lineups meet it and {int(requested)} were requested."
+    )
+
+
 def construction_check_frame(
     lineups: Sequence[pd.DataFrame],
     settings: ConstructionSettings,
@@ -851,6 +1211,10 @@ def construction_check_frame(
                 "Mini-stacks": scored.mini_text,
                 "Favorite RB + DST": scored.favorite_text,
                 "Underdog RBs": scored.dog_text,
+                "QB favorite window": scored.qb_window_text,
+                "DST salary": scored.dst_salary_text,
+                "QB's own WR1": scored.own_wr1_text,
+                "Bring-back WR1 or RB1": scored.bring_top_text,
                 "Result": "Pass" if not scored.failures else "; ".join(scored.failures),
             }
         )
@@ -894,6 +1258,14 @@ def verify_lineups(
                 rule = RULE_MINI
             elif "underdog" in failure:
                 rule = RULE_DOG
+            elif "favorite window" in failure:
+                rule = RULE_QB_WINDOW
+            elif "DST salary" in failure:
+                rule = RULE_DST_SALARY
+            elif "quarterback's own WR1" in failure:
+                rule = RULE_OWN_WR1
+            elif "WR1 or RB1" in failure:
+                rule = RULE_BRING_TOP
             elif "DST" in failure or "defense" in failure:
                 rule = RULE_FAVORITE
             else:
@@ -919,10 +1291,14 @@ class LineupConstructionRule(OptimizerRule):
         by_id = {player.id: self.players_dict[raw] for raw, player in zip(self.players_dict, players)}
         if spec.primary_stack:
             self._primary(solver, spec, players, by_id)
+        if spec.own_wr1:
+            self._own_wr1(solver, players, by_id)
         if spec.mini_stack and int(spec.mini_count) > 0:
             self._mini(solver, spec, players, by_id)
         if spec.rb_dst_favorite:
             self._favorite(solver, spec, spreads, players, by_id)
+        if spec.bring_back_top:
+            self._bring_top(solver, players, by_id)
 
     def _primary(self, solver, spec: ConstructionSettings, players, by_id) -> None:
         quarterbacks = [
@@ -962,6 +1338,46 @@ class LineupConstructionRule(OptimizerRule):
                     1,
                     f"gpp_wr1_{index}",
                 )
+
+    def _own_wr1(self, solver, players, by_id) -> None:
+        """The rostered quarterback brings his team's highest-salary wide receiver."""
+        for index, quarterback in enumerate(self._quarterbacks(players, by_id)):
+            wr1 = _wr1_ids(players, quarterback.team)
+            self._at_least(
+                solver,
+                [by_id[player_id] for player_id in wr1 if player_id in by_id],
+                by_id[quarterback.id],
+                1,
+                f"gpp_own_wr1_{index}",
+            )
+
+    def _bring_top(self, solver, players, by_id) -> None:
+        """A bring-back is the opposing team's highest-salary WR or RB. Ties count."""
+        for index, quarterback in enumerate(self._quarterbacks(players, by_id)):
+            gate = by_id[quarterback.id]
+            if quarterback.opponent is None:
+                solver.add_constraint(
+                    [gate], None, SolverSign.EQ, 0, name=f"gpp_bring_top_game_{index}"
+                )
+                continue
+            targets = _wr1_ids(players, quarterback.opponent) | _rb1_ids(
+                players, quarterback.opponent
+            )
+            self._at_least(
+                solver,
+                [by_id[player_id] for player_id in targets if player_id in by_id],
+                gate,
+                1,
+                f"gpp_bring_top_{index}",
+            )
+
+    @staticmethod
+    def _quarterbacks(players, by_id) -> list[_Athlete]:
+        return [
+            player
+            for player in players
+            if "QB" in player.positions and not is_defense(player.positions) and player.id in by_id
+        ]
 
     def _mini(self, solver, spec: ConstructionSettings, players, by_id) -> None:
         grouped: dict[frozenset[str], list[_Athlete]] = {}
@@ -1099,6 +1515,10 @@ def dropped_rule_message(rule_key: str) -> str:
         "mini": RULE_MINI,
         "favorite": RULE_FAVORITE,
         "dogs": RULE_DOG,
+        "qb_window": RULE_QB_WINDOW,
+        "dst_salary": RULE_DST_SALARY,
+        "own_wr1": RULE_OWN_WR1,
+        "bring_top": RULE_BRING_TOP,
     }
     return _unmet(
         labels.get(rule_key, "Lineup construction"),
@@ -1109,7 +1529,13 @@ def dropped_rule_message(rule_key: str) -> str:
 
 def install_construction_rule(optimizer, settings: ConstructionSettings, spreads: Mapping[str, object]) -> None:
     """Attach the rule to a pydfs optimizer. Does not edit player projections."""
-    if not (settings.primary_stack or settings.mini_stack or settings.rb_dst_favorite):
+    if not (
+        settings.primary_stack
+        or settings.mini_stack
+        or settings.rb_dst_favorite
+        or settings.own_wr1
+        or settings.bring_back_top
+    ):
         return
     optimizer._construction_settings = settings
     optimizer._construction_spreads = dict(spreads or {})
