@@ -15,6 +15,7 @@ import pytest
 from src.exporter import CLASSIC_UPLOAD_COLUMNS, lineups_to_dk_upload_csv
 from src.lineup_rules import (
     OWNERSHIP_CAP_NOT_APPLIED,
+    partial_ownership_message,
     QB_WINDOW_NOT_APPLIED,
     RULE_BRING_TOP,
     RULE_DST_SALARY,
@@ -612,24 +613,7 @@ def test_ownership_cap_names_missing_data_and_leaves_lineups_unchanged():
     capped = missing.generate_lineups()
     assert _ids(capped) == _ids(plain)
     assert OWNERSHIP_CAP_NOT_APPLIED in _message(missing)
-    assert "players have ownership" not in _message(missing)
-
-    partial = frame.copy()
-    partial["Ownership"] = pd.NA
-    partial.loc[partial.index[:4], "Ownership"] = 0.2
-    partial_opt = _quiet()
-    partial_opt.load_from_dataframe(partial)
-    partial_opt.max_cumulative_ownership = 1.25
-    partial_opt.set_lineup_count(1)
-    partial_lineups = partial_opt.generate_lineups()
-    assert _ids(partial_lineups) == _ids(plain)
-    text = _message(partial_opt)
-    assert text.startswith(OWNERSHIP_CAP_NOT_APPLIED)
-    assert "players have ownership" in text
-    bits = text.split("players have ownership")[0].split()
-    owned, total = int(bits[-3]), int(bits[-1])
-    assert bits[-2] == "of"
-    assert 0 < owned < 0.9 * total
+    assert "partial ownership data" not in _message(missing)
 
     complete = frame.copy()
     complete["Ownership"] = 0.01
@@ -674,7 +658,74 @@ def test_complete_ownership_still_applies_the_cap():
     assert "Patrick Mahomes" in set(open_lineups[0]["Name"])
     assert "Patrick Mahomes" not in set(tight_lineups[0]["Name"])
     assert OWNERSHIP_CAP_NOT_APPLIED not in _message(tight_opt)
+    assert "partial ownership data" not in _message(tight_opt)
     assert OWNERSHIP_CAP_NOT_APPLIED not in _message(open_opt)
+
+
+def _legacy_ownership_cap(self, pydfs_optimizer) -> None:
+    """c56daa7: apply the cap whenever anyone has ownership, and say nothing."""
+    self._ownership_cap_note = None
+    if self.max_cumulative_ownership is None:
+        return
+    pool = list(pydfs_optimizer.player_pool.filtered_players)
+    owned = [player for player in pool if player.projected_ownership is not None]
+    if not owned:
+        return
+    avg_cap = float(self.max_cumulative_ownership) / float(len(self.roster_slots))
+    pydfs_optimizer.set_projected_ownership(max_projected_ownership=avg_cap)
+
+
+def _solve_ownership(frame, cap, *, legacy: bool = False):
+    optimizer = _quiet()
+    optimizer.load_from_dataframe(frame)
+    optimizer.max_cumulative_ownership = cap
+    optimizer.set_lineup_count(1)
+    if legacy:
+        optimizer._apply_ownership_cap = _legacy_ownership_cap.__get__(
+            optimizer, type(optimizer)
+        )
+    return optimizer, optimizer.generate_lineups()
+
+
+def test_partial_ownership_applies_the_cap_and_names_the_count():
+    """Players with a number are capped. Players without one are not.
+
+    The lineup ids match the c56daa7 apply path. Only the warning is new.
+    """
+    game = _game("KC", "BUF")
+    other = _game("PHI", "DAL")
+    rows = [
+        _row("QB", "Patrick Mahomes", 1, "KC", 7000, 40, game),
+        _row("QB", "Josh Allen", 2, "BUF", 6000, 18, game),
+        _row("RB", "Isiah Pacheco", 3, "KC", 5000, 12, game),
+        _row("RB", "James Cook", 4, "BUF", 5000, 12, game),
+        _row("WR", "Xavier Worthy", 5, "KC", 4000, 10, game),
+        _row("WR", "Rashee Rice", 6, "KC", 4000, 10, game),
+        _row("WR", "Khalil Shakir", 7, "BUF", 4000, 10, game),
+        _row("TE", "Travis Kelce", 8, "KC", 4000, 10, game),
+        _row("WR", "AJ Brown", 9, "PHI", 4000, 8, other),
+        _row("RB", "Saquon Barkley", 10, "PHI", 5000, 8, other),
+        _row("DST", "Eagles", 11, "PHI", 3000, 6, other),
+    ]
+    frame = _classic_pool(*rows)
+    # One owned player. Everyone else is missing, so coverage is under 90%.
+    frame["Ownership"] = pd.NA
+    frame.loc[frame["Name"] == "Patrick Mahomes", "Ownership"] = 0.8
+
+    open_opt, open_lineups = _solve_ownership(frame, None)
+    current, current_lineups = _solve_ownership(frame, 0.5)
+    legacy, legacy_lineups = _solve_ownership(frame, 0.5, legacy=True)
+
+    assert "Patrick Mahomes" in set(open_lineups[0]["Name"])
+    assert "Patrick Mahomes" not in set(current_lineups[0]["Name"])
+    assert "Josh Allen" in set(current_lineups[0]["Name"])
+    assert _ids(current_lineups) == _ids(legacy_lineups)
+    assert _message(legacy) == ""
+    text = _message(current)
+    assert text == partial_ownership_message(1, len(frame))
+    assert text == "Ownership cap applied to 1 of 11 players (partial ownership data)"
+    assert OWNERSHIP_CAP_NOT_APPLIED not in text
+    assert _message(open_opt) == ""
 
 
 def _window_slate():

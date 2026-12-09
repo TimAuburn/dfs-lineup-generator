@@ -45,9 +45,18 @@ RULE_QB_WINDOW = "QB favorite window"
 RULE_DST_SALARY = "Max DST salary"
 RULE_OWN_WR1 = "Stack includes QB's own WR1"
 RULE_BRING_TOP = "Bring-back WR1 or RB1"
-# Exact report text. Partial coverage appends "X of Y players have ownership."
+# Exact report text. No numbers at all leaves the cap off. A thinner pool still
+# applies the cap and names the count.
 OWNERSHIP_CAP_NOT_APPLIED = "Ownership cap not applied: no ownership data"
 OWNERSHIP_COVERAGE_MIN = 0.90
+
+
+def partial_ownership_message(owned: int, total: int) -> str:
+    """Warning when the cap is on and only some of the pool has ownership."""
+    return (
+        f"Ownership cap applied to {int(owned)} of {int(total)} players "
+        "(partial ownership data)"
+    )
 QB_WINDOW_NOT_APPLIED = "QB favorite window not applied: no spreads"
 
 

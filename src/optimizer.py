@@ -34,6 +34,7 @@ from .identity import install_person_uniqueness
 from .lineup_rules import (
     OWNERSHIP_CAP_NOT_APPLIED,
     OWNERSHIP_COVERAGE_MIN,
+    partial_ownership_message,
     ConstructionSettings,
     defenses_over_salary,
     dropped_rule_message,
@@ -569,27 +570,28 @@ def _is_locked(value: object) -> bool:
     return bool(value)
 
 
-def ownership_coverage_note(players: Sequence[object]) -> Optional[str]:
-    """Report text when the ownership cap must stay off, else None.
+def ownership_cap_plan(players: Sequence[object]) -> tuple[bool, Optional[str]]:
+    """Whether to apply the cumulative cap, and the report line if any.
 
-    Coverage under 90% does not apply the cap. A partial pool names how many
-    players have a number. An empty pool returns None so the caller can no-op
-    without claiming the data was missing.
+    No ownership at all leaves the cap off. Coverage above zero and under 90%
+    applies the cap to the players who have a number, which is what the solver
+    did before the warning existed. Coverage of 90% or more applies the cap
+    with no message. An empty pool applies nothing.
     """
     roster = list(players)
     total = len(roster)
     if total <= 0:
-        return None
+        return False, None
     owned = sum(
         1
         for player in roster
         if getattr(player, "projected_ownership", None) is not None
     )
-    if owned / total >= OWNERSHIP_COVERAGE_MIN:
-        return None
     if owned <= 0:
-        return OWNERSHIP_CAP_NOT_APPLIED
-    return f"{OWNERSHIP_CAP_NOT_APPLIED}. {owned} of {total} players have ownership."
+        return False, OWNERSHIP_CAP_NOT_APPLIED
+    if owned / total < OWNERSHIP_COVERAGE_MIN:
+        return True, partial_ownership_message(owned, total)
+    return True, None
 
 
 def _ownership_fraction(raw: object) -> Optional[float]:
@@ -920,11 +922,12 @@ class BaseNFLOptimizer:
         )
 
     def _apply_ownership_cap(self, optimizer) -> None:
-        """Cumulative ownership ≤ cap when at least 90% of the pool has a number.
+        """Cumulative ownership ≤ cap / roster size, when any ownership exists.
 
-        Missing or partial ownership used to return without a report while the
-        UI still showed the cap as on. The lineups stay on the uncapped model.
-        A complete pool still uses pydfs average ownership ≤ cap / roster size.
+        pydfs only counts players who have a number, which is the same rule as
+        before the warning. No ownership at all leaves the cap off and names
+        that. A partial pool still applies the cap and names the count.
+        Coverage of 90% or more applies the cap with no message.
         """
         self._ownership_cap_note = None
         if self.max_cumulative_ownership is None:
@@ -932,9 +935,10 @@ class BaseNFLOptimizer:
         pool = list(optimizer.player_pool.filtered_players)
         if not pool:
             return
-        note = ownership_coverage_note(pool)
+        apply, note = ownership_cap_plan(pool)
         if note is not None:
             self._ownership_cap_note = note
+        if not apply:
             return
         roster_size = len(self.roster_slots)
         # pydfs enforces average ownership ≤ max_projected_ownership.
