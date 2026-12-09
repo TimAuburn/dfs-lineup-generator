@@ -150,6 +150,14 @@ _SETTING_ATTRS = (
     "favorite_margin",
     "ban_underdog_rbs",
     "underdog_margin",
+    "ban_qb_favorite_window",
+    "qb_favorite_low",
+    "qb_favorite_high",
+    "max_dst_salary",
+    "own_wr1",
+    "bring_back_top",
+    "own_wr1_share",
+    "bring_back_top_share",
     "vegas_spreads",
     "min_teams",
     "game_script_correlation",
@@ -623,6 +631,14 @@ def _apply_game_script_singles(optimizer) -> None:
     optimizer.rb_dst_favorite = False
     optimizer.ban_underdog_rbs = False
     optimizer.primary_bring_back_wr1 = False
+    if hasattr(optimizer, "ban_qb_favorite_window"):
+        optimizer.ban_qb_favorite_window = False
+    if hasattr(optimizer, "max_dst_salary"):
+        optimizer.max_dst_salary = None
+    if hasattr(optimizer, "own_wr1"):
+        optimizer.own_wr1 = False
+    if hasattr(optimizer, "bring_back_top"):
+        optimizer.bring_back_top = False
     optimizer.require_wr_in_stack = False
     optimizer.slate_aware_gpp = False
     optimizer.flex_positions = GAME_SCRIPT_FLEX

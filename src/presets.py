@@ -149,6 +149,15 @@ class PresetConfig:
     favorite_margin: float = 7.0
     ban_underdog_rbs: bool = False
     underdog_margin: float = 7.0
+    # Leave out unlocked QBs favored by this inclusive window. Off except Large GPP.
+    ban_qb_favorite_window: bool = False
+    qb_favorite_low: float = 7.0
+    qb_favorite_high: float = 9.5
+    # None leaves DST salary uncapped. Large GPP defaults to $3,400.
+    max_dst_salary: Optional[int] = None
+    # Portfolio shares. 0 applies the preference to no lineups.
+    own_wr1_share: float = 0.0
+    bring_back_top_share: float = 0.0
     # Showdown cash captain pool. None keeps the default CPT positions.
     captain_positions: Optional[Tuple[str, ...]] = None
     captain_min_salary: Optional[int] = None
@@ -221,6 +230,12 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
         favorite_margin=7.0,
         ban_underdog_rbs=False,
         underdog_margin=7.0,
+        ban_qb_favorite_window=True,
+        qb_favorite_low=7.0,
+        qb_favorite_high=9.5,
+        max_dst_salary=3_400,
+        own_wr1_share=0.0,
+        bring_back_top_share=0.0,
         tiered_salary=True,
         tiered_leave_ratio=0.40,
         tiered_discount_floor=49_200,
@@ -229,6 +244,8 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
             "Large-field multi-entry: QB + WR + WR/TE, skill bring-back, "
             "4–5 players from the quarterback's game, one other two-player "
             "same-game stack, and a favorite's DST paired with that team's RB. "
+            "Quarterbacks favored by 7–9.5 are left out. A DST over $3,400 is left "
+            "out unless that favorite pairing uses it. "
             "FLEX is WR or RB, slate-aware overlap, 50% player exposure, "
             "salary from $49,200 to $50,000."
         ),
@@ -614,13 +631,36 @@ def _construction_summary_rows(config: PresetConfig) -> List[Tuple[str, str]]:
         )
     else:
         dogs = "Off"
+    if config.ban_qb_favorite_window:
+        qb_window = (
+            "Exclude unlocked QBs favored by "
+            f"{_points_label(config.qb_favorite_low)}–{_points_label(config.qb_favorite_high)}"
+        )
+    else:
+        qb_window = "Off"
+    if config.max_dst_salary is None:
+        dst_salary = "Off"
+    else:
+        dst_salary = f"${int(config.max_dst_salary):,}"
+    if float(config.own_wr1_share) <= 0:
+        own_wr1 = "Off"
+    else:
+        own_wr1 = f"{float(config.own_wr1_share) * 100:.0f}% of lineups"
+    if float(config.bring_back_top_share) <= 0:
+        bring_top = "Off"
+    else:
+        bring_top = f"{float(config.bring_back_top_share) * 100:.0f}% of lineups"
     return [
         ("Primary stack", primary),
         ("QB game players", window),
         ("Bring-back WR1", wr1),
+        ("QB's own WR1", own_wr1),
+        ("Bring-back WR1 or RB1", bring_top),
         ("Secondary mini-stack", mini),
         ("Favorite RB + DST", favorite),
         ("Underdog RB restriction", dogs),
+        ("QB favorite window", qb_window),
+        ("Max DST salary", dst_salary),
     ]
 
 
@@ -727,6 +767,16 @@ def apply_preset(
         optimizer.favorite_margin = float(config.favorite_margin)
         optimizer.ban_underdog_rbs = bool(config.ban_underdog_rbs)
         optimizer.underdog_margin = float(config.underdog_margin)
+        optimizer.ban_qb_favorite_window = bool(config.ban_qb_favorite_window)
+        optimizer.qb_favorite_low = float(config.qb_favorite_low)
+        optimizer.qb_favorite_high = float(config.qb_favorite_high)
+        optimizer.max_dst_salary = (
+            None if config.max_dst_salary is None else int(config.max_dst_salary)
+        )
+        optimizer.own_wr1_share = float(config.own_wr1_share)
+        optimizer.bring_back_top_share = float(config.bring_back_top_share)
+        optimizer.own_wr1 = False
+        optimizer.bring_back_top = False
 
     if hasattr(optimizer, "configure_showdown_rules"):
         optimizer.configure_showdown_rules(
