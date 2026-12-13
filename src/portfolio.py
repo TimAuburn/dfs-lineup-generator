@@ -31,7 +31,9 @@ This module is the portfolio layer around that solver:
   ``max_exposure_per_team`` so that strategy allows only the uses still left
   in the portfolio. A team with nothing left has its quarterback removed.
   That matches the solver's own stack ban, which cuts the quarterback group
-  to zero once the stack's exposure is reached. The fraction
+  to zero once the stack's exposure is reached. A locked quarterback is
+  exempt: that team is never blocked, the locked quarterback stays in the
+  pool, and the stack may fill every lineup. The fraction
   ``(remaining - 0.5) / batch`` is used because ``remaining / batch`` can
   round up and allow one extra lineup. A rate of 0 is ignored by pydfs
   (``if not max_exposure``), so a spent team is removed instead of given a
@@ -602,6 +604,7 @@ def explain_shortfall(
     locked: Sequence[Identity] = (),
     solver_constraints: Sequence[str] = (),
     display_names: Optional[Mapping[Identity, str]] = None,
+    stack_exempt_teams: Sequence[str] = (),
 ) -> PortfolioShortfall:
     """Describe a short set without inventing a single binding cause."""
     requested = int(requested)
@@ -632,10 +635,21 @@ def explain_shortfall(
 
     if max_exposure is not None:
         allowed = appearances_allowed(max_exposure, requested)
-        at_cap = [key for key, count in counts.items() if count >= allowed]
-        under = [key for key in eligible_set if counts.get(key, 0) < allowed]
+        # A lock is in every lineup, so it is not "at" the cap and it can
+        # still be rostered after the cap would have stopped anyone else.
+        exempt = set(locked)
+        at_cap = [
+            key
+            for key, count in counts.items()
+            if count >= allowed and key not in exempt
+        ]
+        under = [
+            key
+            for key in eligible_set
+            if key in exempt or counts.get(key, 0) < allowed
+        ]
         percent = float(max_exposure) * 100
-        if allowed <= 0 and eligible_set:
+        if allowed <= 0 and eligible_set and len(under) < int(roster_size):
             proven.append(
                 f"Max player exposure {percent:.0f}% allows 0 appearances in "
                 f"{requested} requested lineups. The cap is below one lineup, "
@@ -653,23 +667,17 @@ def explain_shortfall(
                 f"{float(max_exposure) * 100:.0f}%: {len(at_cap)} players are at "
                 f"{allowed} of {requested} ({_name_list(at_cap, names)})."
             )
-        for key in locked:
-            # A lock is in every lineup. That conflicts with the cap once the
-            # player is already at it, or when the cap allows none.
-            if allowed < 1 or counts.get(key, 0) >= allowed:
-                label = names.get(key) or key[0]
-                proven.append(
-                    f"Lock on {label} forces that player into every lineup, "
-                    f"which the {float(max_exposure) * 100:.0f}% exposure cap "
-                    f"({allowed} of {requested}) does not allow."
-                )
-                break
 
     if stack_exposure is not None and stack_spec:
         allowed = appearances_allowed(stack_exposure, requested)
         usage = team_stack_counts(lineups, stack_spec)
-        at_cap = sorted(team for team, count in usage.items() if count >= allowed)
-        if allowed <= 0:
+        exempt_teams = {str(team) for team in stack_exempt_teams}
+        at_cap = sorted(
+            team
+            for team, count in usage.items()
+            if count >= allowed and str(team) not in exempt_teams
+        )
+        if allowed <= 0 and not exempt_teams:
             proven.append(
                 f"Team stack exposure {float(stack_exposure) * 100:.0f}% allows 0 stacks "
                 f"in {requested} requested lineups. The cap is below one lineup, "
