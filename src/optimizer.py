@@ -38,9 +38,9 @@ from .lineup_rules import (
     ConstructionSettings,
     defenses_over_salary,
     dropped_rule_message,
+    dst_cap_exempt_ids,
     dst_cap_leaves_a_defense,
     dst_salary_drop_message,
-    exempt_favorite_dst_ids,
     install_construction_rule,
     lineup_bring_back_is_wr1_or_rb1,
     lineup_includes_own_wr1,
@@ -1781,6 +1781,8 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         self.qb_favorite_low: float = 7.0
         self.qb_favorite_high: float = 9.5
         self.max_dst_salary: Optional[int] = None
+        # True keeps the favorite RB + DST salary exception. False is a hard cap.
+        self.exempt_favorite_dst_salary: bool = True
         self.own_wr1: bool = False
         self.bring_back_top: bool = False
         self.own_wr1_share: float = 0.0
@@ -1815,6 +1817,7 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             max_dst_salary=(
                 None if self.max_dst_salary is None else int(self.max_dst_salary)
             ),
+            exempt_favorite_dst_salary=bool(self.exempt_favorite_dst_salary),
             own_wr1=bool(self.own_wr1),
             bring_back_top=bool(self.bring_back_top),
         )
@@ -1884,12 +1887,9 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         if applied.max_dst_salary is not None:
             # The favorite rule already forces a same-team RB whenever this DST
             # is rostered, so leaving the DST in the pool exempts it only in
-            # that pairing. Every other over-cap DST is removed.
-            exempt = (
-                exempt_favorite_dst_ids(active, self.vegas_spreads, applied.favorite_margin)
-                if applied.rb_dst_favorite
-                else set()
-            )
+            # that pairing. The exemption toggle turns that exception off.
+            # Every other over-cap DST is removed. Locked DSTs stay either way.
+            exempt = dst_cap_exempt_ids(active, applied, self.vegas_spreads)
             if not dst_cap_leaves_a_defense(
                 active, int(applied.max_dst_salary), self.locked_player_ids, exempt
             ):

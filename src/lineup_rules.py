@@ -82,6 +82,11 @@ class ConstructionSettings:
     qb_favorite_high: float = 9.5
     # None leaves every DST salary eligible. Locked DSTs stay either way.
     max_dst_salary: Optional[int] = None
+    # True keeps a favorite RB + own DST above that cap. False applies the cap
+    # to every unlocked DST. The favorite rule has to be on for the exception
+    # to hold, because that rule is what forces the running back into the lineup.
+    # The default matches the behavior from before the toggle existed.
+    exempt_favorite_dst_salary: bool = True
     # Batch flags. The portfolio share turns these on for some lineups only.
     own_wr1: bool = False
     bring_back_top: bool = False
@@ -649,11 +654,7 @@ def plan_construction(
         applied = replace(applied, ban_qb_favorite_window=False)
         dropped.add("qb_window")
     if applied.max_dst_salary is not None:
-        exempt = (
-            exempt_favorite_dst_ids(roster, spreads, applied.favorite_margin)
-            if applied.rb_dst_favorite
-            else set()
-        )
+        exempt = dst_cap_exempt_ids(roster, applied, spreads)
         if not dst_cap_leaves_a_defense(
             roster, int(applied.max_dst_salary), locked, exempt
         ):
@@ -730,6 +731,23 @@ def quarterbacks_in_favorite_window(
         if team_favored_between(spreads, athlete.team, low, high):
             banned.append(player)
     return banned
+
+
+def dst_cap_exempt_ids(
+    players: Sequence[object],
+    settings: ConstructionSettings,
+    spreads: Optional[Mapping[str, object]],
+) -> set[str]:
+    """Favorite DSTs the salary cap leaves in so the RB pairing can use them.
+
+    The favorite rule forces that running back into any lineup that uses the
+    defense, so the salary exception holds only for that pairing. The toggle
+    turns the exception off without turning the favorite rule off. Locked
+    defenses are kept by the cap filter itself.
+    """
+    if not settings.exempt_favorite_dst_salary or not settings.rb_dst_favorite:
+        return set()
+    return exempt_favorite_dst_ids(players, spreads, settings.favorite_margin)
 
 
 def exempt_favorite_dst_ids(
@@ -1119,7 +1137,7 @@ def _exempt_dst_pair(
     settings: ConstructionSettings,
 ) -> bool:
     """The favorite rule's RB + own DST pairing is the only salary-cap exception."""
-    if not settings.rb_dst_favorite:
+    if not settings.exempt_favorite_dst_salary or not settings.rb_dst_favorite:
         return False
     paired = any(
         player.team == defense.team and is_running_back(player.positions) for player in roster

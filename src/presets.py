@@ -155,6 +155,9 @@ class PresetConfig:
     qb_favorite_high: float = 9.5
     # None leaves DST salary uncapped. Large GPP defaults to $3,400.
     max_dst_salary: Optional[int] = None
+    # Large GPP lets a favorite RB + DST pairing exceed that cap. Other presets
+    # leave the exemption off. The checkbox is disabled while the cap is blank.
+    exempt_favorite_dst_salary: bool = False
     # Portfolio shares. 0 applies the preference to no lineups.
     own_wr1_share: float = 0.0
     bring_back_top_share: float = 0.0
@@ -234,6 +237,7 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
         qb_favorite_low=7.0,
         qb_favorite_high=9.5,
         max_dst_salary=3_400,
+        exempt_favorite_dst_salary=True,
         own_wr1_share=0.0,
         bring_back_top_share=0.0,
         tiered_salary=True,
@@ -642,6 +646,10 @@ def _construction_summary_rows(config: PresetConfig) -> List[Tuple[str, str]]:
         dst_salary = "Off"
     else:
         dst_salary = f"${int(config.max_dst_salary):,}"
+    if config.max_dst_salary is not None and config.exempt_favorite_dst_salary:
+        dst_exemption = "On — favorite RB + DST"
+    else:
+        dst_exemption = "Off"
     if float(config.own_wr1_share) <= 0:
         own_wr1 = "Off"
     else:
@@ -661,6 +669,7 @@ def _construction_summary_rows(config: PresetConfig) -> List[Tuple[str, str]]:
         ("Underdog RB restriction", dogs),
         ("QB favorite window", qb_window),
         ("Max DST salary", dst_salary),
+        ("DST salary exemption", dst_exemption),
     ]
 
 
@@ -773,6 +782,7 @@ def apply_preset(
         optimizer.max_dst_salary = (
             None if config.max_dst_salary is None else int(config.max_dst_salary)
         )
+        optimizer.exempt_favorite_dst_salary = bool(config.exempt_favorite_dst_salary)
         optimizer.own_wr1_share = float(config.own_wr1_share)
         optimizer.bring_back_top_share = float(config.bring_back_top_share)
         optimizer.own_wr1 = False
