@@ -900,9 +900,81 @@ class BaseNFLOptimizer:
             player = optimizer.player_pool.get_player_by_id(player_id)
             if player is None or player in removed:
                 continue
+            # pydfs stops forcing a lock once max exposure is reached, and it
+            # refuses a lock whose max is 0. A lock is every lineup.
+            player.max_exposure = 1.0
             if player in optimizer.player_pool.locked_players:
                 continue
             optimizer.player_pool.lock_player(player)
+
+    def _exposure_lock_keys(self, players: Sequence[Player]) -> set:
+        """People a lock keeps at 100% exposure.
+
+        Showdown captain and flex rows share one key, so a lock on either
+        row covers the person. Captain locks are included even when the
+        captain row is the only id stored.
+        """
+        keys = set(getattr(self, "_captain_lock_keys", ()) or ())
+        locked_ids = self.locked_player_ids
+        if not locked_ids:
+            return keys
+        for player in players:
+            if str(player.id) not in locked_ids:
+                continue
+            key = player_person_key(player)
+            if key[0]:
+                keys.add(key)
+        frame = self._player_df
+        if frame is None or frame.empty or "ID" not in getattr(frame, "columns", ()):
+            return keys
+        team_col = "TeamAbbrev" if "TeamAbbrev" in frame.columns else "Team"
+        for _, row in frame.iterrows():
+            if str(row.get("ID")) not in locked_ids:
+                continue
+            key = person_key(
+                row.get("Name"),
+                row.get(team_col) if team_col in frame.columns else "",
+                row.get("Position"),
+            )
+            if key[0]:
+                keys.add(key)
+        return keys
+
+    def _locked_quarterback_teams(self, players: Sequence[Player]) -> set[str]:
+        """Teams whose quarterback is locked. The stack cap does not apply."""
+        locked_ids = self.locked_player_ids
+        if not locked_ids:
+            return set()
+        teams: set[str] = set()
+        for player in players:
+            if str(player.id) not in locked_ids:
+                continue
+            positions = _player_positions(player) | set(_football_position_set(player))
+            if "QB" not in positions:
+                continue
+            team = str(player.team or "").strip()
+            if team:
+                teams.add(team)
+        return teams
+
+    def _locked_quarterback_teams_from_pool(self) -> Tuple[str, ...]:
+        """Locked quarterback teams, read from the salary pool."""
+        frame = self._player_df
+        locked = self.locked_player_ids
+        if frame is None or frame.empty or not locked or "ID" not in frame.columns:
+            return ()
+        team_col = "TeamAbbrev" if "TeamAbbrev" in frame.columns else "Team"
+        found: List[str] = []
+        for _, row in frame.iterrows():
+            if str(row.get("ID")) not in locked:
+                continue
+            position = str(row.get("Position") or "").split("/")[0].strip().upper()
+            if position != "QB":
+                continue
+            team = str(row.get(team_col) or "").strip()
+            if team and team not in found:
+                found.append(team)
+        return tuple(found)
 
     def _players_for_optimize(self) -> List[Player]:
         if self._player_df is None or not self._players:
@@ -1038,6 +1110,7 @@ class BaseNFLOptimizer:
             return
         allowance: Dict[tuple, int] = {}
         default_allowed = appearances_allowed(exposure, portfolio_size) if enforce_exposure else None
+        locked_keys = self._exposure_lock_keys(players)
         if enforce_kicker:
             kicker_allowed = appearances_allowed(float(kicker), portfolio_size)
             for player in players:
@@ -1045,6 +1118,8 @@ class BaseNFLOptimizer:
                 if "K" not in positions and "K" not in _player_positions(player):
                     continue
                 key = player_person_key(player)
+                if key in locked_keys:
+                    continue
                 if default_allowed is None:
                     allowance[key] = kicker_allowed
                 else:
@@ -1056,13 +1131,12 @@ class BaseNFLOptimizer:
             history.append(set(identities))
             for key in identities:
                 used[key] = used.get(key, 0) + 1
-        if enforce_exposure:
-            # A CPT lock already fills every lineup. The global cap must not
-            # ban that same person, or the lock and the cap contradict.
-            captain_locks = getattr(self, "_captain_lock_keys", ())
+        if locked_keys and (enforce_exposure or enforce_kicker):
+            # A lock fills every lineup. Player, kicker, and cross-batch caps
+            # must not ban that person, or the lock and the cap contradict.
             for player in players:
                 key = player_person_key(player)
-                if key in captain_locks and key not in allowance:
+                if key in locked_keys:
                     allowance[key] = int(portfolio_size)
         if enforce_exposure or enforce_kicker:
             self._tighten_solver_exposure(
@@ -1072,6 +1146,7 @@ class BaseNFLOptimizer:
                 portfolio_size,
                 default_allowed if enforce_exposure else None,
                 kicker if enforce_kicker else None,
+                locked_keys,
             )
         prior_count = len(prior_frames)
         pydfs_optimizer._portfolio_limits = PortfolioRuleState(
@@ -1103,21 +1178,25 @@ class BaseNFLOptimizer:
         portfolio_size: int,
         default_allowed: Optional[int],
         kicker_rate: Optional[float],
+        locked_keys: Optional[set] = None,
     ) -> None:
         """Set each player's pydfs rate so that strategy cannot beat the floor.
 
         The identity rule is the combined captain/flex count. This fraction
         stops a single row, and the first batch, from using pydfs's extra lineup.
+        A locked player stays at 100%. pydfs would otherwise drop the lock
+        once the batch rate is reached.
         """
         kicker_allowed = (
             None
             if kicker_rate is None
             else appearances_allowed(float(kicker_rate), portfolio_size)
         )
-        captain_locks = getattr(self, "_captain_lock_keys", ())
+        exempt = locked_keys if locked_keys is not None else self._exposure_lock_keys(players)
         for player in players:
             key = player_person_key(player)
-            if key in captain_locks:
+            if key in exempt or str(player.id) in self.locked_player_ids:
+                player.max_exposure = 1.0
                 continue
             remaining_caps: List[int] = []
             if default_allowed is not None:
@@ -1365,24 +1444,6 @@ class BaseNFLOptimizer:
             found.append(key)
         return found
 
-    def _locked_identities(self) -> List[tuple]:
-        frame = self._player_df
-        if not self.locked_player_ids or frame is None or frame.empty or "ID" not in frame.columns:
-            return []
-        team_col = "TeamAbbrev" if "TeamAbbrev" in frame.columns else "Team"
-        found = []
-        for _, row in frame.iterrows():
-            if str(row.get("ID")) not in self.locked_player_ids:
-                continue
-            key = person_key(
-                row.get("Name"),
-                row.get(team_col) if team_col in frame.columns else "",
-                row.get("Position"),
-            )
-            if key[0] and key not in found:
-                found.append(key)
-        return found
-
     def _stack_spec(self) -> Tuple[Tuple[str, ...], ...]:
         if not getattr(self, "enable_qb_stack", False):
             return ()
@@ -1402,12 +1463,8 @@ class BaseNFLOptimizer:
         return names
 
     def explain_lineup_shortfall(self, lineups: Sequence[pd.DataFrame], requested: int):
-        # A 100% captain lock is allowed to fill every lineup. The generic
-        # lock-versus-cap note would call that a conflict with max exposure.
-        captain_locks = getattr(self, "_captain_lock_keys", ())
-        locked = [
-            key for key in self._locked_identities() if key not in captain_locks
-        ]
+        # Locks are 100% exposure, so a lock is not a conflict with the
+        # player cap. A locked quarterback's team is not a stack-cap conflict.
         return explain_shortfall(
             lineups,
             requested=int(requested),
@@ -1418,9 +1475,10 @@ class BaseNFLOptimizer:
             min_exposure=self.min_exposure,
             eligible=self._eligible_identities(),
             roster_size=len(self.roster_slots),
-            locked=locked,
+            locked=tuple(self._exposure_lock_keys(())),
             solver_constraints=self._solver_constraint_notes,
             display_names=self._display_names(),
+            stack_exempt_teams=tuple(self._locked_quarterback_teams_from_pool()),
         )
 
     def _reset_min_tracking(self) -> None:
@@ -1453,7 +1511,9 @@ class BaseNFLOptimizer:
         if needed <= 0:
             return
         self._min_slot_defs = self._min_roster_slots()
-        for player in pydfs_optimizer.player_pool.filtered_players:
+        present_players = list(pydfs_optimizer.player_pool.filtered_players)
+        locked_keys = self._exposure_lock_keys(present_players)
+        for player in present_players:
             key = player_person_key(player)
             if not key[0]:
                 continue
@@ -1468,7 +1528,11 @@ class BaseNFLOptimizer:
             self._min_teams.setdefault(key, str(player.team or "").strip().upper())
             self._min_positions[key] = self._min_positions.get(key, frozenset()) | positions
             self._min_position_labels[key] = "/".join(sorted(self._min_positions[key]))
-            allowance = self._identity_allowance(player, portfolio_size)
+            # A lock is allowed in every lineup. The max must not shrink it.
+            if key in locked_keys:
+                allowance = None
+            else:
+                allowance = self._identity_allowance(player, portfolio_size)
             current = self._min_allowed.get(key, allowance)
             if allowance is None:
                 self._min_allowed.setdefault(key, None)
@@ -2079,7 +2143,10 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
                 and _player_positions(player) & allowed
             ]
             if not bring_backs:
-                optimizer.player_pool.remove_player(qb)
+                # A lock stays in the pool. Dropping the quarterback here would
+                # build later lineups without him.
+                if str(qb.id) not in self.locked_player_ids:
+                    optimizer.player_pool.remove_player(qb)
                 continue
             optimizer.add_players_group(
                 PlayersGroup(
@@ -2121,6 +2188,7 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             prior = list(getattr(self, "_active_prior_lineups", None) or [])
             batch_size = getattr(self, "_active_batch_size", None) or self.lineup_count
             portfolio_size = self.portfolio_size or batch_size
+            exempt_teams = self._locked_quarterback_teams(players)
             if stack_exposure is not None and batch_size and portfolio_size:
                 usage = team_stack_counts(prior, normalize_stack_spec(spec))
                 teams = sorted({str(player.team) for player in players if player.team})
@@ -2131,9 +2199,17 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
                     prior_counts=usage,
                     teams=teams,
                 )
+                if exempt_teams:
+                    blocked = [team for team in blocked if team not in exempt_teams]
+                    for team in exempt_teams:
+                        per_team[team] = 1.0
+                locked_ids = self.locked_player_ids
                 for player in players:
-                    if str(player.team) in blocked and "QB" in _player_positions(player):
-                        optimizer.player_pool.remove_player(player)
+                    if str(player.team) not in blocked or "QB" not in _player_positions(player):
+                        continue
+                    if str(player.id) in locked_ids:
+                        continue
+                    optimizer.player_pool.remove_player(player)
             if per_team is not None:
                 optimizer.add_stack(
                     PositionsStack(spec, max_exposure_per_team=per_team or None)
@@ -3035,8 +3111,12 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
         cap = self.kicker_max_exposure
         if cap is None:
             return
+        locked_keys = self._exposure_lock_keys(players)
+        locked_ids = self.locked_player_ids
         for player in players:
             if self._football_pos(player) != "K":
+                continue
+            if str(player.id) in locked_ids or player_person_key(player) in locked_keys:
                 continue
             if player.max_exposure is None or player.max_exposure > cap:
                 player.max_exposure = cap
