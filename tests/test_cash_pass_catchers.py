@@ -44,7 +44,9 @@ MAIN_CASH_CSV = "9b1614d798c5819fcf0be8f831d38f1ee25a323aa01c12932446b471049272f
 # cash 6980178f01545bef57fc4fdcaa43bc1b7c92459e014f779ba102aae40a437533
 # GPP  f9ede315707544ed6eb97d22954b54c86259e2bda6a932c638d10d6067ecb9ff
 MAIN_SHOWDOWN_CASH_CSV = "86f97c743ee8fc958a82bac7b4ccec9b519187e6dca0d3f80ed7b637030c489a"
-MAIN_SMALL_GPP_CSV = "fa796590470cf9dc48fb533fd6d311e49711384a9c51be93ae2d7616481a6c6d"
+# One tight end per lineup. The previous hash, when FLEX could take a second
+# tight end, was fa796590470cf9dc48fb533fd6d311e49711384a9c51be93ae2d7616481a6c6d.
+MAIN_SMALL_GPP_CSV = "7eb6d79c4bae8e22fb207c3340f0038018a8452aff350d932342a04457114176"
 MAIN_LARGE_GPP_CSV = "a39e4aea971f8aeb6b44d09f78baeeef06d4cfec480fdc5000deffca8efe1236"
 MAIN_SHOWDOWN_GPP_CSV = "ca1c1d108254474e30b53e304eabb040be834045eed4e19e43c72f5030f0578b"
 
@@ -397,7 +399,11 @@ def test_wr_in_flex_counts_toward_the_team_cap():
 def test_te_in_flex_counts_toward_the_team_cap():
     frame = _flex_te_pool()
     flex_positions = ("RB", "WR", "TE")
-    open_lineup = _cash(frame, cap=False, flex=flex_positions).generate_lineups()[0]
+    # Cash defaults to one tight end. Open that cap so FLEX can take the second
+    # tight end and this test can show the pass-catcher rule counting it.
+    open_optimizer = _cash(frame, cap=False, flex=flex_positions)
+    open_optimizer.max_tes = 2
+    open_lineup = open_optimizer.generate_lineups()[0]
     flex = open_lineup.loc[open_lineup["Slot"] == "FLEX"].iloc[0]
     assert flex["Position"] == "TE"
     assert flex["Team"] == "PHI"
@@ -405,7 +411,9 @@ def test_te_in_flex_counts_toward_the_team_cap():
     assert len(phi) == 2
     assert open_lineup.loc[open_lineup["Slot"] == "QB", "Team"].iloc[0] != "PHI"
 
-    capped = _cash(frame, flex=flex_positions).generate_lineups()[0]
+    capped_optimizer = _cash(frame, flex=flex_positions)
+    capped_optimizer.max_tes = 2
+    capped = capped_optimizer.generate_lineups()[0]
     phi = capped[(capped["Team"] == "PHI") & capped["Position"].isin(["WR", "TE"])]
     assert len(phi) <= 1
     assert pass_catcher_violations(capped, strict=False) == ()

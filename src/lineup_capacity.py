@@ -134,6 +134,7 @@ _SETTING_ATTRS = (
     "require_wr_in_stack",
     "slate_aware_gpp",
     "flex_positions",
+    "max_tes",
     "min_skill_salary",
     "pass_catcher_team_cap",
     "strict_pass_catcher_cap",

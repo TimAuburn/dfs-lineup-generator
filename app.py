@@ -185,6 +185,10 @@ from src.presets import (
     flex_position_label,
     flex_positions_for_label,
     format_settings_comparison,
+    max_te_choices,
+    max_te_flex_note,
+    max_tes_from_choice,
+    max_tes_label,
     get_preset_config,
     presets_for_format,
 )
@@ -394,6 +398,32 @@ def _render_salary_detection() -> None:
 def _preset_key(preset: ContestPreset, name: str) -> str:
     """Widget keys include the preset so controls reset when the preset changes."""
     return f"{name}_{preset.value}"
+
+
+def _max_te_input(
+    preset: ContestPreset,
+    preset_cfg: PresetConfig,
+    contest_format: ContestFormat,
+) -> int | None:
+    """Sidebar Max TEs control. Each preset keeps its own value."""
+    options = list(max_te_choices(contest_format))
+    default = max_tes_label(preset_cfg.max_tes)
+    if default not in options:
+        default = "Off"
+    choice = st.selectbox(
+        "Max TEs per lineup",
+        options=options,
+        index=options.index(default),
+        key=_preset_key(preset, "max_tes"),
+        help=(
+            "The most tight ends in one lineup. Showdown counts the captain. "
+            "Off leaves the count uncapped. On Classic, a second tight end "
+            "has to come from Flex."
+        ),
+    )
+    if choice is None:
+        return None
+    return max_tes_from_choice(str(choice))
 
 
 def _render_settings_comparison(rows: List[Tuple[str, str, str]]) -> None:
@@ -1258,6 +1288,11 @@ def _collect_strategy_overrides(
         )
         if flex_choice is not None:
             overrides["flex_positions"] = flex_positions_for_label(str(flex_choice))
+        max_tes = _max_te_input(preset, preset_cfg, contest_format)
+        overrides["max_tes"] = max_tes
+        flex_note = max_te_flex_note(overrides.get("flex_positions"), max_tes)
+        if flex_note:
+            st.caption(flex_note)
         if bool(enable_qb_stack) != preset_cfg.enable_qb_stack:
             changed.append("QB stack")
         elif enable_qb_stack and int(stack_pass_catchers) != preset_cfg.stack_pass_catchers:
@@ -1275,6 +1310,8 @@ def _collect_strategy_overrides(
             preset_cfg.flex_positions
         ):
             changed.append("Flex")
+        if max_tes != preset_cfg.max_tes:
+            changed.append("Max TEs")
         if preset_cfg.pass_catcher_team_cap:
             strict_pass_catchers = st.checkbox(
                 "Strict one pass catcher per team",
@@ -1296,6 +1333,10 @@ def _collect_strategy_overrides(
         overrides.update(construction_overrides)
         changed.extend(construction_changed)
     else:
+        max_tes = _max_te_input(preset, preset_cfg, contest_format)
+        overrides["max_tes"] = max_tes
+        if max_tes != preset_cfg.max_tes:
+            changed.append("Max TEs")
         min_default = int(preset_cfg.min_salary_cap or 0)
         max_default = int(preset_cfg.max_salary_cap or DK_SALARY_CAP)
         use_salary_window = st.checkbox(
@@ -1562,8 +1603,8 @@ def _collect_strategy_overrides(
             help=(
                 "Split this batch across games. Each game uses that game's "
                 "quarterback, one same-team pass catcher, and an opposing "
-                "skill player. Flex is WR or RB, and no skill player faces "
-                "the defense. Lineups share at most 4 players."
+                "skill player. Flex is WR or RB, the Max TEs cap still applies, "
+                "and no skill player faces the defense. Lineups share at most 4 players."
             ),
         )
         if enable_game_script:
@@ -1631,6 +1672,9 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
         optimizer.exclude_vs_dst = overrides["exclude_vs_dst"]
     if "flex_positions" in overrides and hasattr(optimizer, "flex_positions"):
         optimizer.flex_positions = overrides["flex_positions"]
+    if "max_tes" in overrides and hasattr(optimizer, "max_tes"):
+        chosen = overrides["max_tes"]
+        optimizer.max_tes = None if chosen is None else int(chosen)
     if "strict_pass_catcher_cap" in overrides and hasattr(optimizer, "strict_pass_catcher_cap"):
         optimizer.strict_pass_catcher_cap = bool(overrides["strict_pass_catcher_cap"])
     if "primary_stack" in overrides and hasattr(optimizer, "primary_stack"):

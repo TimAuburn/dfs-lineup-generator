@@ -82,6 +82,9 @@ class PresetConfig:
     require_wr_in_stack: bool = False
     # FLEX eligibility. None keeps RB, WR, and TE. ("RB", "WR") blocks a second tight end.
     flex_positions: Optional[Tuple[str, ...]] = None
+    # Hard cap on tight ends in one lineup, captain included on Showdown.
+    # None leaves the count uncapped. Classic presets default to 1.
+    max_tes: Optional[int] = None
     # Classic cash drops WR/RB/TE under this salary unless the user locks them.
     min_skill_salary: Optional[int] = None
     # Classic cash only. At most one WR or TE from a team unless its QB is rostered.
@@ -177,6 +180,7 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
         jitter_pct=(0.0, 0.0),
         enable_qb_stack=False,
         flex_positions=("RB", "WR"),
+        max_tes=1,
         min_skill_salary=4_200,
         pass_catcher_team_cap=True,
         strict_pass_catcher_cap=False,
@@ -187,7 +191,8 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
             "Single deterministic cash lineup. No stacks. FLEX is WR or RB. "
             "WR, RB, and TE under $4,200 are excluded unless locked. "
             "At most one WR or TE from a team unless that team's quarterback is rostered. "
-            "A quarterback is never rostered with a running back from the same team, including FLEX."
+            "A quarterback is never rostered with a running back from the same team, including FLEX. "
+            "At most one tight end."
         ),
     ),
     ContestPreset.CLASSIC_SMALL_GPP: PresetConfig(
@@ -201,7 +206,11 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
         enable_bring_back=False,
         exclude_vs_dst=True,
         max_repeating_players=6,
-        description="Small-field GPP: light jitter, QB + 1 WR/TE, exclude vs DST, max 6 repeats.",
+        max_tes=1,
+        description=(
+            "Small-field GPP: light jitter, QB + 1 WR/TE, exclude vs DST, "
+            "max 6 repeats, at most one tight end."
+        ),
     ),
     ContestPreset.CLASSIC_LARGE_GPP: PresetConfig(
         format=ContestFormat.CLASSIC,
@@ -216,6 +225,7 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
         bring_back_position="SKILL",
         require_wr_in_stack=True,
         flex_positions=("RB", "WR"),
+        max_tes=1,
         slate_aware_gpp=True,
         exclude_vs_dst=True,
         max_repeating_players=5,
@@ -250,7 +260,7 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
             "same-game stack, and a favorite's DST paired with that team's RB. "
             "Quarterbacks favored by 7–9.5 are left out. A DST over $3,400 is left "
             "out unless that favorite pairing uses it. "
-            "FLEX is WR or RB, slate-aware overlap, 50% player exposure, "
+            "FLEX is WR or RB, at most one tight end, slate-aware overlap, 50% player exposure, "
             "salary from $49,200 to $50,000."
         ),
     ),
@@ -393,6 +403,58 @@ def flex_position_label(positions: Optional[Tuple[str, ...]]) -> str:
     return ", ".join(sorted(wanted))
 
 
+def max_tes_label(value: Optional[int]) -> str:
+    """Settings-table label. None is Off."""
+    if value is None:
+        return "Off"
+    return str(int(value))
+
+
+def max_te_choices(contest_format: ContestFormat) -> Tuple[str, ...]:
+    """Max TEs labels. Classic has the TE spot plus Flex. Showdown has six spots."""
+    if contest_format is ContestFormat.SHOWDOWN:
+        return ("1", "2", "3", "4", "5", "6", "Off")
+    return ("1", "2", "Off")
+
+
+def max_tes_from_choice(choice: str) -> Optional[int]:
+    """Parse a Max TEs label. Off means no cap."""
+    label = str(choice).strip()
+    if label == "Off":
+        return None
+    if label not in {"1", "2", "3", "4", "5", "6"}:
+        raise ValueError("Max TEs must be 1–6 or Off")
+    return int(label)
+
+
+def flex_allows_tight_end(positions: Optional[Tuple[str, ...]]) -> bool:
+    """None is the full DraftKings flex, which includes a tight end."""
+    if not positions:
+        return True
+    return "TE" in {str(pos).upper() for pos in positions}
+
+
+def max_te_flex_note(
+    flex_positions: Optional[Tuple[str, ...]],
+    max_tes: Optional[int],
+) -> Optional[str]:
+    """Caption when Flex and Max TEs disagree about a second tight end.
+
+    Flex that includes TE, with a cap of 1, still blocks that second tight end.
+    Flex that excludes TE already leaves only the TE spot, so 2 or Off does not add one.
+    """
+    allows = flex_allows_tight_end(flex_positions)
+    if allows and max_tes == 1:
+        return (
+            "Flex can be a tight end. Max TEs still keeps each lineup to 1 tight end."
+        )
+    if not allows and (max_tes is None or int(max_tes) > 1):
+        return (
+            "Flex does not include a tight end, so a lineup already has at most 1 tight end."
+        )
+    return None
+
+
 def format_preset_summary(config: PresetConfig) -> List[Tuple[str, str]]:
     """
     Build readable (setting, value) rows for UI display from a PresetConfig.
@@ -433,6 +495,7 @@ def format_preset_summary(config: PresetConfig) -> List[Tuple[str, str]]:
             rows.append(("Stacks", "None"))
         rows.extend(_construction_summary_rows(config))
         rows.append(("Flex", flex_position_label(config.flex_positions)))
+        rows.append(("Max TEs", max_tes_label(config.max_tes)))
         if config.min_skill_salary is not None:
             rows.append(("Skill salary floor", f"${config.min_skill_salary:,}"))
         if config.pass_catcher_team_cap:
@@ -554,6 +617,7 @@ def format_preset_summary(config: PresetConfig) -> List[Tuple[str, str]]:
                 str(config.max_kickers) if config.max_kickers is not None else "No limit",
             )
         )
+        rows.append(("Max TEs", max_tes_label(config.max_tes)))
 
     rows.append(
         (
@@ -756,6 +820,8 @@ def apply_preset(
         optimizer.slate_aware_gpp = bool(config.slate_aware_gpp)
     if hasattr(optimizer, "flex_positions"):
         optimizer.flex_positions = config.flex_positions
+    if hasattr(optimizer, "max_tes"):
+        optimizer.max_tes = None if config.max_tes is None else int(config.max_tes)
     if hasattr(optimizer, "min_skill_salary"):
         optimizer.min_skill_salary = config.min_skill_salary
     if hasattr(optimizer, "pass_catcher_team_cap"):
