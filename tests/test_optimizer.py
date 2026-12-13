@@ -111,6 +111,7 @@ def test_classic_cash_preset_deterministic_single_lineup():
     assert optimizer.enable_qb_stack is False
     assert optimizer.jitter_pct == (0.0, 0.0)
     assert optimizer.flex_positions == ("RB", "WR")
+    assert optimizer.max_tes == 1
     assert optimizer.min_skill_salary == 4_200
     assert optimizer.pass_catcher_team_cap is True
     assert optimizer.strict_pass_catcher_cap is False
@@ -139,6 +140,7 @@ def test_classic_small_gpp_preset_rules():
     assert optimizer.enable_bring_back is False
     assert optimizer.exclude_vs_dst is True
     assert optimizer.max_repeating_players == 6
+    assert optimizer.max_tes == 1
     assert optimizer.jitter_pct == (0.05, 0.08)
     assert optimizer.pass_catcher_team_cap is False
     assert optimizer.strict_pass_catcher_cap is False
@@ -153,6 +155,7 @@ def test_classic_small_gpp_preset_rules():
             lineup["Position"].astype(str).str.contains("WR|TE", regex=True), "Team"
         ]
         assert (pass_catcher_teams == qb_team).any()
+        assert int((lineup["Position"] == "TE").sum()) <= 1
 
 
 def test_classic_large_gpp_preset_clamps_lineups_and_sets_ownership_cap():
@@ -166,6 +169,7 @@ def test_classic_large_gpp_preset_clamps_lineups_and_sets_ownership_cap():
     assert optimizer.bring_back_position == "SKILL"
     assert optimizer.require_wr_in_stack is True
     assert optimizer.flex_positions == ("RB", "WR")
+    assert optimizer.max_tes == 1
     assert optimizer.slate_aware_gpp is True
     assert optimizer.max_repeating_players == 5
     assert optimizer.max_cumulative_ownership == 1.25
@@ -521,6 +525,7 @@ def test_showdown_pipeline_roster_salary_and_export():
     assert optimizer.captain_min_salary == 8_000
     assert optimizer.flex_min_salary == 3_500
     assert optimizer.max_kickers == 1
+    assert optimizer.max_tes is None
     assert optimizer.ban_dst is True
     assert optimizer.max_below_salary_players == 1
     assert optimizer.below_salary_threshold == 4_500
@@ -1014,6 +1019,7 @@ def test_showdown_gpp_preset_with_game_script():
     assert optimizer.cpt_qb_pass_catchers == 2
     assert optimizer.max_repeating_players == 3
     assert optimizer.max_kickers == 1
+    assert optimizer.max_tes is None
     assert optimizer.allow_kicker_captain is False
     assert optimizer.max_rbs_per_team is None
     assert optimizer.max_quarterbacks is None

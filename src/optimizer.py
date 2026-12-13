@@ -775,6 +775,8 @@ class BaseNFLOptimizer:
         self.exclude_inactive: bool = True
         # Player IDs the user forced into the lineup. Salary floors skip these.
         self.locked_player_ids: set[str] = set()
+        # None leaves the tight-end count uncapped. Classic presets set this to 1.
+        self.max_tes: Optional[int] = None
         self._ownership_cap_note: Optional[str] = None
         # Set by a multi-batch portfolio (tiers or game scripts). None means
         # this generate() call is the whole exported set.
@@ -906,6 +908,44 @@ class BaseNFLOptimizer:
             if player in optimizer.player_pool.locked_players:
                 continue
             optimizer.player_pool.lock_player(player)
+
+    def _apply_te_limit(self, optimizer, players: Sequence[Player]) -> None:
+        """Cap tight ends in one lineup. Locked tight ends are never removed.
+
+        The group counts roster rows. Showdown captain and flex of the same
+        person are two rows, and person uniqueness already keeps one of them.
+        A lock past the cap is refused before the solve, with the locks left
+        in place, instead of dropping one to make the model feasible.
+        """
+        cap = self.max_tes
+        if cap is None:
+            return
+        limit = int(cap)
+        if limit < 1:
+            raise ValueError("Max TEs must be at least 1, or Off.")
+        active = _players_still_in_pool(optimizer, players)
+        tight = [player for player in active if "TE" in _football_position_set(player)]
+        locked_ids = {str(player_id) for player_id in self.locked_player_ids}
+        locked_names: List[str] = []
+        seen: set[tuple] = set()
+        for player in tight:
+            if str(player.id) not in locked_ids:
+                continue
+            key = player_person_key(player)
+            if key in seen:
+                continue
+            seen.add(key)
+            locked_names.append(str(player.full_name).strip() or str(player.id))
+        if len(seen) > limit:
+            listed = ", ".join(locked_names)
+            raise RuntimeError(
+                f"Max TEs is {limit}, but {len(seen)} tight ends are locked ({listed}). "
+                "Unlock a tight end or raise Max TEs. No locked player was removed."
+            )
+        people = {player_person_key(player) for player in tight}
+        if len(people) <= limit:
+            return
+        optimizer.add_players_group(PlayersGroup(tight, max_from_group=limit))
 
     def _exposure_lock_keys(self, players: Sequence[Player]) -> set:
         """People a lock keeps at 100% exposure.
@@ -1586,6 +1626,7 @@ class BaseNFLOptimizer:
             ("max_kickers", "K"),
             ("max_dst", "DST"),
             ("max_quarterbacks", "QB"),
+            ("max_tes", "TE"),
         ):
             value = getattr(self, attr, None)
             if value is not None:
@@ -2226,6 +2267,7 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         self._apply_flex_positions(optimizer)
         self._apply_skill_salary_floor(optimizer, players)
         self._apply_locked_players(optimizer)
+        self._apply_te_limit(optimizer, players)
         self._apply_exclude_vs_dst(optimizer)
         self._apply_ownership_cap(optimizer)
         self._apply_lineup_construction(
@@ -3740,6 +3782,7 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
         self._apply_confirmed_quarterbacks(optimizer, players)
         self._apply_flex_salary_floor(optimizer, players)
         self._apply_locked_players(optimizer)
+        self._apply_te_limit(optimizer, players)
         self._apply_cheap_player_cap(optimizer, players)
         self._apply_same_team_rb_limit(optimizer, players)
         self._apply_starting_core(optimizer, players)
@@ -4208,6 +4251,7 @@ def optimize_preference_shares(
     return lineups
 
 
+# max_tes is absent on purpose. Game-script batches keep the sidebar cap.
 _GAME_SCRIPT_FIELDS = (
     "min_salary_cap",
     "max_salary_cap",
