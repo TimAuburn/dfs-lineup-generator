@@ -892,9 +892,22 @@ def _construction_controls(
         placeholder="Off",
         key=_preset_key(preset, "max_dst_salary"),
         help=(
-            "Blank turns the cap off. A DST over this salary is removed unless it "
-            "is locked, or the favorite RB + DST rule pairs it with a running back "
-            "from the same team. That exception is only for that pairing."
+            "Blank turns the cap off and disables the exemption below. A DST over "
+            "this salary is removed unless it is locked, or that exemption keeps "
+            "a favorite RB + DST pairing. The exception is only for that pairing."
+        ),
+    )
+    exempt_favorite_dst = st.checkbox(
+        "Exempt RB + DST favorite pairings from Max DST salary",
+        value=bool(preset_cfg.exempt_favorite_dst_salary),
+        disabled=max_dst_salary is None,
+        key=_preset_key(preset, "exempt_favorite_dst_salary"),
+        help=(
+            "On keeps a DST over the cap when RB + own DST for a big favorite "
+            "pairs it with a running back from that team. The build report marks "
+            "that defense exempt. Off applies the cap to every unlocked DST, "
+            "including that pairing. A locked DST stays either way. "
+            "This box is disabled while Max DST salary is blank."
         ),
     )
     settings = _ConstructionSettings(
@@ -914,6 +927,7 @@ def _construction_controls(
         qb_favorite_low=float(qb_favorite_low),
         qb_favorite_high=float(qb_favorite_high),
         max_dst_salary=None if max_dst_salary is None else int(max_dst_salary),
+        exempt_favorite_dst_salary=bool(exempt_favorite_dst),
     )
     for message in construction_problem_messages(settings):
         st.warning(message)
@@ -936,6 +950,7 @@ def _construction_controls(
         "qb_favorite_low": settings.qb_favorite_low,
         "qb_favorite_high": settings.qb_favorite_high,
         "max_dst_salary": settings.max_dst_salary,
+        "exempt_favorite_dst_salary": settings.exempt_favorite_dst_salary,
     }
     changed: List[str] = []
     if settings.primary_stack != bool(preset_cfg.primary_stack):
@@ -973,6 +988,8 @@ def _construction_controls(
         and int(settings.max_dst_salary) != int(preset_dst)
     ):
         changed.append("Max DST salary")
+    if bool(settings.exempt_favorite_dst_salary) != bool(preset_cfg.exempt_favorite_dst_salary):
+        changed.append("DST salary exemption")
     if int(own_wr1_pct) != int(round(float(preset_cfg.own_wr1_share) * 100)):
         changed.append("QB's own WR1")
     if int(bring_top_pct) != int(round(float(preset_cfg.bring_back_top_share) * 100)):
@@ -1580,6 +1597,7 @@ def _construction_settings_from_overrides(overrides: Dict[str, Any]) -> _Constru
             if overrides.get("max_dst_salary") is None
             else int(overrides.get("max_dst_salary"))
         ),
+        exempt_favorite_dst_salary=bool(overrides.get("exempt_favorite_dst_salary", False)),
     )
 
 
@@ -1633,6 +1651,10 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
         optimizer.qb_favorite_high = float(overrides.get("qb_favorite_high", 9.5))
         dst_cap = overrides.get("max_dst_salary", None)
         optimizer.max_dst_salary = None if dst_cap is None else int(dst_cap)
+        if hasattr(optimizer, "exempt_favorite_dst_salary"):
+            optimizer.exempt_favorite_dst_salary = bool(
+                overrides.get("exempt_favorite_dst_salary", False)
+            )
         optimizer.own_wr1_share = float(overrides.get("own_wr1_share", 0.0) or 0.0)
         optimizer.bring_back_top_share = float(
             overrides.get("bring_back_top_share", 0.0) or 0.0

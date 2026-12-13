@@ -25,6 +25,7 @@ from src.lineup_rules import (
     RULE_QB_WINDOW,
     ConstructionSettings,
     assess_lineup,
+    construction_check_frame,
     construction_problem_messages,
     lineup_bring_back_is_wr1_or_rb1,
     lineup_includes_own_wr1,
@@ -38,7 +39,14 @@ from src.optimizer import (
 )
 from src.portfolio import appearances_allowed, appearances_needed, team_stack_counts, normalize_stack_spec
 from src.parser import parse_dk_csv
-from src.presets import ContestPreset, apply_preset, format_preset_summary, get_preset_config
+from src.presets import (
+    ContestPreset,
+    apply_preset,
+    config_with_overrides,
+    format_preset_summary,
+    format_settings_comparison,
+    get_preset_config,
+)
 
 MOCK_CSV = Path(__file__).parent / "mock_dk_salaries.csv"
 MOCK_SHOWDOWN = Path(__file__).parent / "mock_dk_showdown.csv"
@@ -111,6 +119,7 @@ def _solve(rows, *, settings: ConstructionSettings, spreads=None, n: int = 1):
     optimizer.qb_favorite_low = settings.qb_favorite_low
     optimizer.qb_favorite_high = settings.qb_favorite_high
     optimizer.max_dst_salary = settings.max_dst_salary
+    optimizer.exempt_favorite_dst_salary = settings.exempt_favorite_dst_salary
     optimizer.own_wr1 = settings.own_wr1
     optimizer.bring_back_top = settings.bring_back_top
     optimizer.set_vegas_spreads(spreads or {})
@@ -141,6 +150,7 @@ def test_large_gpp_defaults_turn_three_rules_on_and_the_underdog_rule_off():
     assert cfg.qb_favorite_low == 7
     assert cfg.qb_favorite_high == 9.5
     assert cfg.max_dst_salary == 3_400
+    assert cfg.exempt_favorite_dst_salary is True
     assert cfg.own_wr1_share == 0
     assert cfg.bring_back_top_share == 0
     rows = dict(format_preset_summary(cfg))
@@ -152,6 +162,7 @@ def test_large_gpp_defaults_turn_three_rules_on_and_the_underdog_rule_off():
     assert rows["Underdog RB restriction"] == "Off"
     assert "7–9.5" in rows["QB favorite window"]
     assert rows["Max DST salary"] == "$3,400"
+    assert rows["DST salary exemption"] == "On — favorite RB + DST"
     assert rows["QB's own WR1"] == "Off"
     assert rows["Bring-back WR1 or RB1"] == "Off"
     for preset in (
@@ -167,7 +178,10 @@ def test_large_gpp_defaults_turn_three_rules_on_and_the_underdog_rule_off():
         assert other.ban_underdog_rbs is False
         assert other.ban_qb_favorite_window is False
         assert other.max_dst_salary is None
+        assert other.exempt_favorite_dst_salary is False
         assert other.own_wr1_share == 0
+        if other.format.value == "classic":
+            assert dict(format_preset_summary(other))["DST salary exemption"] == "Off"
         assert other.bring_back_top_share == 0
 
 
@@ -881,6 +895,334 @@ def test_dst_salary_cap_is_dropped_when_it_would_empty_the_pool():
     assert "not applied" in _message(optimizer)
     # The cap was dropped, so a DST over $3,400 can still be rostered.
     assert int(lineups[0].loc[lineups[0]["Position"] == "DST", "Salary"].iloc[0]) > 3400
+
+
+def _sea_cap_slate():
+    """A $3,700 Seahawks DST favored by 7, plus a Chiefs DST under $3,500."""
+    game = _game("SEA", "ARI")
+    other = _game("KC", "BUF")
+    rows = [
+        _row("QB", "Sam Darnold", 1, "SEA", 6000, 22, game),
+        _row("RB", "Kenneth Walker", 2, "SEA", 6400, 16, game),
+        _row("WR", "Jaxon Smith-Njigba", 3, "SEA", 7000, 18, game),
+        _row("WR", "Cooper Kupp", 4, "SEA", 4500, 10, game),
+        _row("TE", "AJ Barner", 5, "SEA", 3500, 8, game),
+        _row("WR", "Marvin Harrison", 6, "ARI", 5500, 12, game),
+        _row("RB", "James Conner", 7, "ARI", 5000, 9, game),
+        _row("DST", "Seahawks", 8, "SEA", 3700, 20, game),
+        _row("QB", "Patrick Mahomes", 9, "KC", 7000, 24, other),
+        _row("RB", "Isiah Pacheco", 10, "KC", 5600, 12, other),
+        _row("WR", "Xavier Worthy", 11, "KC", 5000, 11, other),
+        _row("WR", "Rashee Rice", 12, "KC", 4800, 10, other),
+        _row("TE", "Travis Kelce", 13, "KC", 4500, 9, other),
+        _row("RB", "James Cook", 14, "BUF", 6000, 14, other),
+        _row("WR", "Khalil Shakir", 15, "BUF", 4000, 8, other),
+        _row("DST", "Chiefs", 16, "KC", 2800, 6, other),
+    ]
+    spreads = {"SEA": -7, "ARI": 7, "KC": -3, "BUF": 3}
+    return rows, spreads
+
+
+def _dst_report(lineups, settings, pool, spreads, locked_ids=None) -> str:
+    scored = assess_lineup(
+        lineups[0], settings, pool=pool, spreads=spreads, locked_ids=locked_ids
+    )
+    frame = construction_check_frame(lineups, settings, pool=pool, spreads=spreads)
+    return f"{scored.dst_salary_text} | {frame['DST salary'].iloc[0]}"
+
+
+def test_favorite_exemption_allows_the_over_cap_rb_dst_and_marks_it_exempt():
+    rows, spreads = _sea_cap_slate()
+    settings = ConstructionSettings(
+        rb_dst_favorite=True,
+        favorite_margin=7,
+        max_dst_salary=3500,
+        exempt_favorite_dst_salary=True,
+    )
+    optimizer, lineups, pool = _solve(rows, settings=settings, spreads=spreads)
+    assert lineups
+    dst = lineups[0][lineups[0]["Position"] == "DST"].iloc[0]
+    assert dst["Team"] == "SEA"
+    assert int(dst["Salary"]) == 3700
+    assert "Kenneth Walker" in set(lineups[0]["Name"])
+    assert "Chiefs" not in set(lineups[0]["Name"])
+    report = _dst_report(lineups, settings, pool, spreads)
+    assert "SEA exempt" in report
+    assert assess_lineup(
+        lineups[0], settings, pool=pool, spreads=spreads
+    ).failures == ()
+    assert optimizer.last_construction_report is None or (
+        "exempt" not in optimizer.last_construction_report.message
+    )
+
+
+def test_strict_dst_cap_rejects_an_unlocked_favorite_pairing_and_omits_exempt():
+    rows, spreads = _sea_cap_slate()
+    settings = ConstructionSettings(
+        rb_dst_favorite=True,
+        favorite_margin=7,
+        max_dst_salary=3500,
+        exempt_favorite_dst_salary=False,
+    )
+    optimizer, lineups, pool = _solve(rows, settings=settings, spreads=spreads)
+    assert lineups
+    dst = lineups[0][lineups[0]["Position"] == "DST"].iloc[0]
+    assert dst["Team"] != "SEA"
+    assert int(dst["Salary"]) <= 3500
+    assert "Seahawks" not in set(lineups[0]["Name"])
+    applied = optimizer.construction_settings()
+    if optimizer.last_construction_report is not None:
+        applied = optimizer.last_construction_report.applied
+    report = _dst_report(lineups, applied, pool, spreads)
+    assert "exempt" not in report
+    assert "exempt" not in _message(optimizer)
+
+    # A lock still keeps the expensive favorite. The report does not call it exempt.
+    locked = _quiet()
+    locked.load_from_dataframe(pd.DataFrame(rows))
+    locked.rb_dst_favorite = True
+    locked.favorite_margin = 7
+    locked.max_dst_salary = 3500
+    locked.exempt_favorite_dst_salary = False
+    locked.set_locked_players({"8"})
+    locked.set_vegas_spreads(spreads)
+    locked.set_lineup_count(1)
+    locked_lineup = locked.generate_lineups()[0]
+    assert "8" in set(locked_lineup["ID"].astype(str))
+    assert "SEA" in set(locked_lineup.loc[locked_lineup["Position"] == "DST", "Team"])
+    scored = assess_lineup(
+        locked_lineup,
+        locked.construction_settings(),
+        pool=locked.last_projected_frame,
+        spreads=spreads,
+        locked_ids={"8"},
+    )
+    assert scored.failures == ()
+    assert scored.dst_salary_text == "SEA"
+    assert "exempt" not in scored.dst_salary_text
+
+
+def test_strict_dst_cap_is_dropped_when_the_only_dst_is_an_over_cap_favorite():
+    rows, spreads = _sea_cap_slate()
+    only_sea = [row for row in rows if row["TeamAbbrev"] != "KC" or row["Position"] != "DST"]
+    settings = ConstructionSettings(
+        rb_dst_favorite=True,
+        favorite_margin=7,
+        max_dst_salary=3500,
+        exempt_favorite_dst_salary=False,
+    )
+    optimizer, lineups, pool = _solve(only_sea, settings=settings, spreads=spreads)
+    assert len(lineups) == 1
+    assert RULE_DST_SALARY in _message(optimizer)
+    assert "No DST is at or under $3,500, so the cap was not applied." in _message(optimizer)
+    assert "exempt" not in _message(optimizer)
+    applied = optimizer.last_construction_report.applied
+    assert applied.max_dst_salary is None
+    report = _dst_report(lineups, applied, pool, spreads)
+    assert report.startswith("Off")
+    assert "exempt" not in report
+
+
+def _compared(preset, actual):
+    return {
+        setting: (default, value)
+        for setting, default, value in format_settings_comparison(preset, actual)
+    }
+
+
+def test_settings_table_shows_the_dst_salary_exemption_when_active_or_changed():
+    large = get_preset_config(ContestPreset.CLASSIC_LARGE_GPP)
+    same = config_with_overrides(
+        large, lineup_count=large.default_lineup_count, overrides={}
+    )
+    assert _compared(large, same)["DST salary exemption"] == (
+        "On — favorite RB + DST",
+        "On — favorite RB + DST",
+    )
+    strict = config_with_overrides(
+        large,
+        lineup_count=large.default_lineup_count,
+        overrides={"exempt_favorite_dst_salary": False},
+    )
+    assert _compared(large, strict)["DST salary exemption"] == (
+        "On — favorite RB + DST",
+        "Off",
+    )
+    assert _compared(large, strict)["Max DST salary"] == ("$3,400", "$3,400")
+    cleared = config_with_overrides(
+        large,
+        lineup_count=large.default_lineup_count,
+        overrides={"max_dst_salary": None},
+    )
+    assert _compared(large, cleared)["DST salary exemption"] == (
+        "On — favorite RB + DST",
+        "Off",
+    )
+    assert _compared(large, cleared)["Max DST salary"] == ("$3,400", "Off")
+
+    cash = get_preset_config(ContestPreset.CLASSIC_CASH)
+    assert dict(format_preset_summary(cash))["DST salary exemption"] == "Off"
+    opted_in = config_with_overrides(
+        cash,
+        lineup_count=1,
+        overrides={"max_dst_salary": 3500, "exempt_favorite_dst_salary": True},
+    )
+    assert _compared(cash, opted_in)["DST salary exemption"] == (
+        "Off",
+        "On — favorite RB + DST",
+    )
+
+
+def test_apply_preset_copies_the_dst_salary_exemption():
+    large = NFLClassicOptimizer()
+    apply_preset(large, ContestPreset.CLASSIC_LARGE_GPP, jitter_seed=42)
+    assert large.exempt_favorite_dst_salary is True
+    assert large.max_dst_salary == 3400
+    for preset in (
+        ContestPreset.CLASSIC_CASH,
+        ContestPreset.CLASSIC_SMALL_GPP,
+    ):
+        optimizer = NFLClassicOptimizer()
+        apply_preset(optimizer, preset, jitter_seed=42)
+        assert optimizer.exempt_favorite_dst_salary is False
+        assert optimizer.max_dst_salary is None
+
+
+EXEMPT_LABEL = "Exempt RB + DST favorite pairings from Max DST salary"
+
+
+def _exempt_box(app):
+    return next(item for item in app.checkbox if item.label == EXEMPT_LABEL)
+
+
+def _widget_disabled(widget) -> bool:
+    if hasattr(widget, "disabled"):
+        return bool(widget.disabled)
+    proto = widget.proto
+    return bool(getattr(proto, "disabled", False))
+
+
+def _sidebar_labels(app) -> list[str]:
+    """Widget labels in sidebar document order."""
+    labels: list[str] = []
+
+    def walk(node) -> None:
+        label = getattr(node, "label", None)
+        if isinstance(label, str) and label:
+            labels.append(label)
+        children = getattr(node, "children", None)
+        if isinstance(children, dict):
+            for key in sorted(children):
+                walk(children[key])
+
+    walk(app.sidebar)
+    return labels
+
+
+def _salary_input(app):
+    return next(item for item in app.number_input if item.label == "Max DST salary")
+
+
+def _settings_frame(app) -> pd.DataFrame:
+    for frame in app.dataframe:
+        value = getattr(frame, "value", None)
+        if isinstance(value, pd.DataFrame) and "Setting" in getattr(value, "columns", []):
+            return value
+    raise AssertionError("settings comparison table was not rendered")
+
+
+def _preset_select(app):
+    return next(item for item in app.selectbox if item.label == "Contest Preset")
+
+
+def test_sidebar_exemption_follows_the_preset_and_the_salary_cap():
+    """Large-Field GPP starts checked. A blank cap disables the box. Presets keep their own value."""
+    from unittest.mock import patch
+
+    app_test = pytest.importorskip("streamlit.testing.v1")
+    app_path = Path(__file__).resolve().parents[1] / "app.py"
+    with patch("src.weather.fetch_slate_weather", return_value={}), patch(
+        "src.vegas_cache.fetch_vegas_lines", return_value={}
+    ):
+        app = app_test.AppTest.from_file(str(app_path), default_timeout=120)
+        app.session_state["contest_format"] = "classic"
+        app.session_state["contest_preset"] = ContestPreset.CLASSIC_LARGE_GPP.value
+        app.run()
+        assert not app.exception, app.exception
+
+        box = _exempt_box(app)
+        salary = _salary_input(app)
+        assert box.value is True
+        assert _widget_disabled(box) is False
+        assert int(salary.value) == 3400
+        table = _settings_frame(app).set_index("Setting")
+        assert table.loc["DST salary exemption", "Preset default"] == "On — favorite RB + DST"
+        assert table.loc["DST salary exemption", "Actual"] == "On — favorite RB + DST"
+
+        # The checkbox is the sidebar control directly under Max DST salary.
+        labels = _sidebar_labels(app)
+        salary_at = labels.index("Max DST salary")
+        assert labels[salary_at + 1] == EXEMPT_LABEL
+
+        box.set_value(False).run()
+        assert not app.exception, app.exception
+        assert _exempt_box(app).value is False
+        table = _settings_frame(app).set_index("Setting")
+        assert table.loc["DST salary exemption", "Actual"] == "Off"
+        assert table.loc["Max DST salary", "Actual"] == "$3,400"
+        assert any(
+            "DST salary exemption" in str(getattr(item, "value", ""))
+            for item in app.info
+        )
+
+        # Each preset keeps its own cap and checkbox. Cash starts with the cap blank.
+        _exempt_box(app).set_value(True).run()
+        _preset_select(app).set_value(ContestPreset.CLASSIC_CASH.value).run()
+        assert not app.exception, app.exception
+        cash_box = _exempt_box(app)
+        assert cash_box.value is False
+        assert _widget_disabled(cash_box) is True
+        assert _salary_input(app).value is None
+        cash_table = _settings_frame(app).set_index("Setting")
+        assert cash_table.loc["DST salary exemption", "Preset default"] == "Off"
+        assert cash_table.loc["DST salary exemption", "Actual"] == "Off"
+        assert cash_table.loc["Max DST salary", "Actual"] == "Off"
+
+        # A salary on this preset enables the box and leaves it unchecked.
+        _salary_input(app).set_value(3500).run()
+        assert not app.exception, app.exception
+        cash_ready = _exempt_box(app)
+        assert int(_salary_input(app).value) == 3500
+        assert _widget_disabled(cash_ready) is False
+        assert cash_ready.value is False
+        cash_table = _settings_frame(app).set_index("Setting")
+        assert cash_table.loc["DST salary exemption", "Actual"] == "Off"
+        assert cash_table.loc["Max DST salary", "Actual"] == "$3,500"
+
+        _preset_select(app).set_value(ContestPreset.CLASSIC_SMALL_GPP.value).run()
+        assert not app.exception, app.exception
+        small_box = _exempt_box(app)
+        assert small_box.value is False
+        assert _widget_disabled(small_box) is True
+        assert _salary_input(app).value is None
+
+        _preset_select(app).set_value(ContestPreset.CLASSIC_LARGE_GPP.value).run()
+        assert not app.exception, app.exception
+        restored = _exempt_box(app)
+        assert int(_salary_input(app).value) == 3400
+        assert _widget_disabled(restored) is False
+        assert restored.value is True
+        table = _settings_frame(app).set_index("Setting")
+        assert table.loc["DST salary exemption", "Actual"] == "On — favorite RB + DST"
+        assert table.loc["Max DST salary", "Actual"] == "$3,400"
+
+        # Cash still has the salary typed above, and its checkbox is still off.
+        _preset_select(app).set_value(ContestPreset.CLASSIC_CASH.value).run()
+        assert not app.exception, app.exception
+        cash_again = _exempt_box(app)
+        assert int(_salary_input(app).value) == 3500
+        assert _widget_disabled(cash_again) is False
+        assert cash_again.value is False
 
 
 def _share_slate():

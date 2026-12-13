@@ -154,6 +154,7 @@ _SETTING_ATTRS = (
     "qb_favorite_low",
     "qb_favorite_high",
     "max_dst_salary",
+    "exempt_favorite_dst_salary",
     "own_wr1",
     "bring_back_top",
     "own_wr1_share",
