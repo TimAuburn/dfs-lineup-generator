@@ -438,23 +438,73 @@ def overlap_cap_for_slate(
     configured: Optional[int],
     n_games: int,
     slate_aware: bool,
+    overlap_clamp: Optional[bool] = None,
 ) -> Optional[int]:
-    """Cap shared players at 4 on slates with fewer than 10 games."""
+    """Cap shared players at 4 on slates with fewer than 10 games.
+
+    ``overlap_clamp`` defaults to ``slate_aware`` so existing callers keep the
+    combined short-slate behavior. Passing it separately lets the 4-player
+    clamp turn off without changing the stack-exposure rule.
+    """
     if configured is None:
         return None
     cap = int(configured)
-    if slate_aware and int(n_games) < SMALL_SLATE_GAME_LIMIT:
+    clamp = bool(slate_aware) if overlap_clamp is None else bool(overlap_clamp)
+    if clamp and int(n_games) < SMALL_SLATE_GAME_LIMIT:
         return min(cap, SMALL_SLATE_REPEATING_CAP)
     return cap
 
 
-def stack_exposure_for_slate(n_games: int, slate_aware: bool) -> Optional[float]:
-    """Limit how often one team's double stack can repeat across the batch."""
-    if not slate_aware:
-        return None
-    if int(n_games) <= SHORT_SLATE_GAME_LIMIT:
+def stack_exposure_for_slate(
+    n_games: int,
+    slate_aware: bool,
+    short_slate_cap: Optional[bool] = None,
+) -> Optional[float]:
+    """Limit how often one team's double stack can repeat across the batch.
+
+    ``short_slate_cap`` defaults to ``slate_aware``. When it is off, a short
+    slate uses the ordinary 40% slate-aware cap (or no cap when slate-aware
+    stacking is off) instead of the 30% short-slate cap.
+    """
+    cap_on = bool(slate_aware) if short_slate_cap is None else bool(short_slate_cap)
+    if cap_on and int(n_games) <= SHORT_SLATE_GAME_LIMIT:
         return SHORT_SLATE_STACK_EXPOSURE
-    return DEFAULT_STACK_EXPOSURE
+    if slate_aware:
+        return DEFAULT_STACK_EXPOSURE
+    return None
+
+
+def slate_overlap_clamp_enabled(optimizer) -> bool:
+    """True when this optimizer applies the short-slate 4-player overlap clamp."""
+    flag = getattr(optimizer, "short_slate_overlap_clamp", None)
+    if flag is None:
+        return bool(getattr(optimizer, "slate_aware_gpp", False))
+    return bool(flag)
+
+
+def slate_stack_cap_enabled(optimizer) -> bool:
+    """True when this optimizer applies the short-slate 30% team-stack cap."""
+    flag = getattr(optimizer, "short_slate_stack_cap", None)
+    if flag is None:
+        return bool(getattr(optimizer, "slate_aware_gpp", False))
+    return bool(flag)
+
+
+def validate_standard_tier_floor(
+    floor: int,
+    standard_cap: int = DK_SALARY_CAP,
+) -> int:
+    """Return ``floor`` when it is a usable standard-tier salary minimum."""
+    floor = int(floor)
+    standard_cap = int(standard_cap)
+    if floor < 0:
+        raise ValueError("standard tier floor cannot be negative")
+    if floor > standard_cap:
+        raise ValueError(
+            f"standard tier floor ${floor:,} cannot exceed the standard cap "
+            f"${standard_cap:,}"
+        )
+    return floor
 
 
 # Game-script portfolios share at most this many players across every bucket.
@@ -771,6 +821,8 @@ class BaseNFLOptimizer:
         self.jitter_seed: Optional[int] = DEFAULT_JITTER_SEED
         self.min_salary_cap: Optional[int] = None
         self.max_salary_cap: Optional[int] = None
+        # Full-cap tier floor. Generate reads this when tiered salary is on.
+        self.standard_tier_floor: int = STANDARD_TIER_FLOOR
         # Drop OUT / IR / Doubtful players. Questionable players stay eligible.
         self.exclude_inactive: bool = True
         # Player IDs the user forced into the lineup. Salary floors skip these.
@@ -1857,6 +1909,15 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         self.require_wr_in_stack: bool = False
         # Short slates tighten overlap and team-stack exposure.
         self.slate_aware_gpp: bool = False
+        # None follows slate_aware_gpp so older callers keep the combined rule.
+        # True/False is the independent UI toggle.
+        self.short_slate_stack_cap: Optional[bool] = None
+        self.short_slate_overlap_clamp: Optional[bool] = None
+        # Classic drops backup skill players unless this is turned off.
+        self.drop_backup_players: bool = True
+        # When a construction rule makes the batch infeasible, drop that rule
+        # and keep building. Off returns only strictly compliant lineups.
+        self.relax_construction: bool = True
         self.last_game_count: int = 0
         self.last_overlap_cap: Optional[int] = None
         self.last_stack_exposure: Optional[float] = None
@@ -2212,10 +2273,27 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         self._apply_injury_filter(optimizer)
         optimizer.player_pool.load_players(players)
         n_games = count_slate_games(players)
-        overlap_cap = overlap_cap_for_slate(
-            self.max_repeating_players, n_games, self.slate_aware_gpp
+        overlap_clamp = (
+            bool(self.slate_aware_gpp)
+            if self.short_slate_overlap_clamp is None
+            else bool(self.short_slate_overlap_clamp)
         )
-        stack_exposure = stack_exposure_for_slate(n_games, self.slate_aware_gpp)
+        stack_cap = (
+            bool(self.slate_aware_gpp)
+            if self.short_slate_stack_cap is None
+            else bool(self.short_slate_stack_cap)
+        )
+        overlap_cap = overlap_cap_for_slate(
+            self.max_repeating_players,
+            n_games,
+            self.slate_aware_gpp,
+            overlap_clamp=overlap_clamp,
+        )
+        stack_exposure = stack_exposure_for_slate(
+            n_games,
+            self.slate_aware_gpp,
+            short_slate_cap=stack_cap,
+        )
         self.last_game_count = n_games
         self.last_overlap_cap = overlap_cap
         self.last_stack_exposure = stack_exposure
@@ -2494,9 +2572,12 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         original = self._player_df
         if original is None:
             return super()._players_for_optimize()
-        trimmed = drop_backup_players(original)
-        if trimmed.empty:
-            raise RuntimeError("No starters left after removing backup players.")
+        if bool(getattr(self, "drop_backup_players", True)):
+            trimmed = drop_backup_players(original)
+            if trimmed.empty:
+                raise RuntimeError("No starters left after removing backup players.")
+        else:
+            trimmed = original
         self._player_df = trimmed
         try:
             return super()._players_for_optimize()
@@ -2539,13 +2620,32 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             raw_lineups = self._consume_lineups(optimizer, count, players, prior)
         except GenerateLineupException as exc:
             self._solver_constraint_notes = list(getattr(exc, "invalid_constraints", []) or [])
-            relaxed = self._relax_construction(players, count, prior)
+            relaxed = None
+            if bool(getattr(self, "relax_construction", True)):
+                relaxed = self._relax_construction(players, count, prior)
             if relaxed is not None:
                 raw_lineups = relaxed
             elif getattr(self, "_capacity_probe", False):
                 return []
             elif self._inside_portfolio:
                 raw_lineups = []
+            elif not bool(getattr(self, "relax_construction", True)):
+                # Strict mode keeps every construction rule. Name the shortfall
+                # instead of dropping primary stack or favorite RB+DST.
+                self._finalize_min_report([], count)
+                self._finalize_construction_report([])
+                self.last_shortfall = self.explain_lineup_shortfall([], count)
+                self._attribute_pass_catcher_shortfall(players, [], count)
+                self._attribute_same_team_qb_rb_shortfall(players, [], count)
+                report = getattr(self, "last_construction_report", None)
+                parts = []
+                if self.last_shortfall is not None and self.last_shortfall.message:
+                    parts.append(self.last_shortfall.message)
+                if report is not None and report.message:
+                    parts.append(report.message)
+                raise RuntimeError(
+                    " ".join(parts) or "No strictly compliant lineups could be built."
+                ) from exc
             elif self._limits_configured():
                 self._finalize_min_report([], count)
                 self._finalize_construction_report([])
@@ -3979,11 +4079,12 @@ def optimize_tiered_salaries(
     standard_cap: int = DK_SALARY_CAP,
     discount_cap: int = 49_500,
     discount_floor: int = 48_000,
+    standard_floor: int = STANDARD_TIER_FLOOR,
 ) -> List[pd.DataFrame]:
     """
     Build a portfolio where only ``leave_money_ratio`` of lineups spend under the cap.
 
-    The first batch uses salary bounds of $49,800–``standard_cap`` and contains
+    The first batch uses salary bounds of ``standard_floor``–``standard_cap`` and contains
     ``(1 - leave_money_ratio) * total_n`` lineups. The rest are solved after
     ``set_max_salary_cap(discount_cap)`` and ``set_min_salary_cap(discount_floor)``.
     Salary settings on ``optimizer`` are restored when the call finishes.
@@ -3992,10 +4093,7 @@ def optimize_tiered_salaries(
     standard_cap = int(standard_cap)
     discount_cap = int(discount_cap)
     discount_floor = int(discount_floor)
-    if STANDARD_TIER_FLOOR > standard_cap:
-        raise ValueError(
-            f"standard_cap must be at least ${STANDARD_TIER_FLOOR:,}"
-        )
+    standard_floor = validate_standard_tier_floor(standard_floor, standard_cap)
     if discount_floor > discount_cap:
         raise ValueError("discount_floor cannot exceed discount_cap")
 
@@ -4018,7 +4116,7 @@ def optimize_tiered_salaries(
     try:
         if standard_n:
             optimizer.set_max_salary_cap(standard_cap)
-            optimizer.set_min_salary_cap(STANDARD_TIER_FLOOR)
+            optimizer.set_min_salary_cap(standard_floor)
             optimizer.portfolio_lineups = []
             lineups.extend(optimizer.generate_lineups(standard_n))
         if discount_n:
@@ -4113,6 +4211,7 @@ def optimize_preference_shares(
     standard_cap: int = DK_SALARY_CAP,
     discount_cap: int = 49_500,
     discount_floor: int = 48_000,
+    standard_floor: int = STANDARD_TIER_FLOOR,
 ) -> List[pd.DataFrame]:
     """Build lineups in batches, the same way tiered salary does.
 
@@ -4135,6 +4234,7 @@ def optimize_preference_shares(
                 standard_cap=standard_cap,
                 discount_cap=discount_cap,
                 discount_floor=discount_floor,
+                standard_floor=standard_floor,
             )
         return list(optimizer.generate_lineups(total_n))
 
@@ -4147,6 +4247,7 @@ def optimize_preference_shares(
         tiered=bool(tiered),
         leave_money_ratio=float(leave_money_ratio),
     )
+    standard_floor = validate_standard_tier_floor(standard_floor, standard_cap)
     previous_min = optimizer.min_salary_cap
     previous_max = optimizer.max_salary_cap
     previous_size = getattr(optimizer, "portfolio_size", None)
@@ -4170,7 +4271,7 @@ def optimize_preference_shares(
     def _apply_tier(tier: str) -> None:
         if tier == "standard":
             optimizer.set_max_salary_cap(int(standard_cap))
-            optimizer.set_min_salary_cap(STANDARD_TIER_FLOOR)
+            optimizer.set_min_salary_cap(int(standard_floor))
         elif tier == "discount":
             optimizer.set_max_salary_cap(int(discount_cap))
             optimizer.set_min_salary_cap(int(discount_floor))
@@ -4261,6 +4362,8 @@ _GAME_SCRIPT_FIELDS = (
     "bring_back_position",
     "require_wr_in_stack",
     "slate_aware_gpp",
+    "short_slate_stack_cap",
+    "short_slate_overlap_clamp",
     "flex_positions",
     "exclude_vs_dst",
     "max_repeating_players",
@@ -4324,6 +4427,10 @@ def optimize_game_scripts(
         optimizer.bring_back_top = False
         optimizer.require_wr_in_stack = False
         optimizer.slate_aware_gpp = False
+        if hasattr(optimizer, "short_slate_stack_cap"):
+            optimizer.short_slate_stack_cap = False
+        if hasattr(optimizer, "short_slate_overlap_clamp"):
+            optimizer.short_slate_overlap_clamp = False
         optimizer.flex_positions = GAME_SCRIPT_FLEX
         optimizer.exclude_vs_dst = True
         optimizer.set_max_repeating_players(repeating)
