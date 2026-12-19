@@ -73,13 +73,18 @@ def projections_for_solve(
     pool: pd.DataFrame,
     lines: dict | None,
     weather_by_home: dict | None = None,
+    *,
+    apply_vegas: bool = True,
+    apply_weather: bool = True,
 ) -> pd.DataFrame:
     """Projection the optimizer should receive for these odds and this wind.
 
     Automatic rows are the clean baseline plus the current Vegas and wind
     delta. ``ProjectionOverride`` replaces that number exactly. The baseline
     is never the adjusted result, so a second call does not compound, and a
-    removed total or a calmer wind returns the baseline.
+    removed total or a calmer wind returns the baseline. Turning Vegas or
+    weather off skips only that adjustment and still starts from the clean
+    baseline, so a later toggle-on recomputes from the same numbers.
     """
     updated = stamp_projection_baseline(pool)
     if updated is None or updated.empty or "Projection" not in updated.columns:
@@ -87,7 +92,13 @@ def projections_for_solve(
     baseline = pd.to_numeric(updated["ProjectionBaseline"], errors="coerce")
     working = updated.copy()
     working["Projection"] = baseline.to_numpy()
-    deltas = projection_deltas(working, lines or {}, weather_by_home or {})
+    deltas = projection_deltas(
+        working,
+        lines or {},
+        weather_by_home or {},
+        apply_vegas=apply_vegas,
+        apply_weather=apply_weather,
+    )
     delta_values = pd.to_numeric(
         pd.Series(deltas.to_numpy(), index=updated.index),
         errors="coerce",

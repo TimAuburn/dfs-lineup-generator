@@ -526,17 +526,25 @@ def projection_deltas(
     pool: pd.DataFrame,
     lines: dict,
     weather_by_home: Optional[dict] = None,
+    *,
+    apply_vegas: bool = True,
+    apply_weather: bool = True,
 ) -> pd.Series:
     """Signed point change from Vegas ITT and wind, before captain scoring or jitter.
 
     A positive value is a boost. A negative value is a cut. Quarterbacks,
     kickers, and defenses stay at 0 unless outdoor wind applies to them.
+    Turning either adjustment off leaves that step out and does not write
+    the skipped result back onto ``pool``.
     """
     if pool is None or pool.empty or "Projection" not in pool.columns:
         return pd.Series(dtype="float64")
     base = pd.to_numeric(pool["Projection"], errors="coerce")
-    adjusted = apply_vegas_projections(pool, lines or {})
-    adjusted = apply_weather_projections(adjusted, weather_by_home or {})
+    adjusted = pool.copy()
+    if apply_vegas:
+        adjusted = apply_vegas_projections(adjusted, lines or {})
+    if apply_weather:
+        adjusted = apply_weather_projections(adjusted, weather_by_home or {})
     updated = pd.to_numeric(adjusted["Projection"], errors="coerce")
     return (updated - base).round(2)
 
@@ -545,6 +553,9 @@ def apply_projection_delta(
     pool: pd.DataFrame,
     lines: dict,
     weather_by_home: Optional[dict] = None,
+    *,
+    apply_vegas: bool = True,
+    apply_weather: bool = True,
 ) -> pd.DataFrame:
     """Return a copy where Projection includes Delta and Sleeper stays original.
 
@@ -561,7 +572,13 @@ def apply_projection_delta(
         base = sleeper.where(sleeper.notna(), base)
     working = updated.copy()
     working["Projection"] = base.to_numpy()
-    deltas = projection_deltas(working, lines, weather_by_home)
+    deltas = projection_deltas(
+        working,
+        lines,
+        weather_by_home,
+        apply_vegas=apply_vegas,
+        apply_weather=apply_weather,
+    )
     updated["Delta"] = deltas.to_numpy()
     updated["Projection"] = (base + deltas).round(2).to_numpy()
     return updated

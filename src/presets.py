@@ -96,6 +96,19 @@ class PresetConfig:
     ban_same_team_qb_rb: bool = False
     # Fewer than 10 games tightens the repeating-player cap; 4 games lowers stack exposure.
     slate_aware_gpp: bool = False
+    # Independent short-slate rules. Large-Field GPP turns both on with slate_aware_gpp.
+    # When the stack cap is on: 30% on <=4-game slates, 40% otherwise. Off: no cap.
+    short_slate_stack_cap: bool = False
+    short_slate_overlap_clamp: bool = False
+    # Classic drops backup skill players. Off keeps them in the solve pool.
+    drop_backup_players: bool = True
+    # Off keeps every construction rule and reports a shortfall instead of dropping one.
+    relax_construction: bool = True
+    # Full-cap tier floor when tiered salary is on. Must stay at or under the cap.
+    standard_tier_floor: int = 49_800
+    # Projection adjustments. Both stay on unless the user turns one off.
+    apply_vegas_adjustments: bool = True
+    apply_weather_adjustments: bool = True
     exclude_vs_dst: bool = False
     max_repeating_players: Optional[int] = None
     # Cumulative ownership cap as a fraction (1.25 == 125%). None = do not apply.
@@ -227,6 +240,8 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
         flex_positions=("RB", "WR"),
         max_tes=1,
         slate_aware_gpp=True,
+        short_slate_stack_cap=True,
+        short_slate_overlap_clamp=True,
         exclude_vs_dst=True,
         max_repeating_players=5,
         max_cumulative_ownership=1.25,
@@ -507,6 +522,36 @@ def format_preset_summary(config: PresetConfig) -> List[Tuple[str, str]]:
         rows.append(("Exclude vs DST", "Yes" if config.exclude_vs_dst else "No"))
         rows.append(
             (
+                "Per-team stack cap",
+                "On" if config.short_slate_stack_cap else "Off",
+            )
+        )
+        rows.append(
+            (
+                "Short-slate overlap clamp",
+                "On" if config.short_slate_overlap_clamp else "Off",
+            )
+        )
+        rows.append(
+            (
+                "Backup players",
+                "Dropped" if config.drop_backup_players else "Kept",
+            )
+        )
+        rows.append(
+            (
+                "Relax construction on shortfall",
+                "On" if config.relax_construction else "Off",
+            )
+        )
+        rows.append(
+            (
+                "Standard salary floor",
+                f"${int(config.standard_tier_floor):,}",
+            )
+        )
+        rows.append(
+            (
                 "Max player exposure",
                 (
                     f"{config.max_player_exposure * 100:.0f}%"
@@ -641,6 +686,18 @@ def format_preset_summary(config: PresetConfig) -> List[Tuple[str, str]]:
         rows.append(("Ownership cap", "None"))
 
     rows.append(("Tiered salary", _tiered_salary_label(config)))
+    rows.append(
+        (
+            "Vegas adjustments",
+            "On" if config.apply_vegas_adjustments else "Off",
+        )
+    )
+    rows.append(
+        (
+            "Weather adjustments",
+            "On" if config.apply_weather_adjustments else "Off",
+        )
+    )
 
     if config.description:
         rows.append(("Strategy notes", config.description))
@@ -745,7 +802,7 @@ def _tiered_salary_label(config: PresetConfig) -> str:
     standard_n = max(0, min(total, standard_n))
     discount_n = total - standard_n
     return (
-        f"{standard_n} at $49,800–$50,000; "
+        f"{standard_n} at ${int(config.standard_tier_floor):,}–$50,000; "
         f"{discount_n} at ${int(config.tiered_discount_floor):,}–${int(config.tiered_discount_cap):,}"
     )
 
@@ -818,6 +875,16 @@ def apply_preset(
     if hasattr(optimizer, "require_wr_in_stack"):
         optimizer.require_wr_in_stack = bool(config.require_wr_in_stack)
         optimizer.slate_aware_gpp = bool(config.slate_aware_gpp)
+    if hasattr(optimizer, "short_slate_stack_cap"):
+        optimizer.short_slate_stack_cap = bool(config.short_slate_stack_cap)
+    if hasattr(optimizer, "short_slate_overlap_clamp"):
+        optimizer.short_slate_overlap_clamp = bool(config.short_slate_overlap_clamp)
+    if hasattr(optimizer, "drop_backup_players"):
+        optimizer.drop_backup_players = bool(config.drop_backup_players)
+    if hasattr(optimizer, "relax_construction"):
+        optimizer.relax_construction = bool(config.relax_construction)
+    if hasattr(optimizer, "standard_tier_floor"):
+        optimizer.standard_tier_floor = int(config.standard_tier_floor)
     if hasattr(optimizer, "flex_positions"):
         optimizer.flex_positions = config.flex_positions
     if hasattr(optimizer, "max_tes"):

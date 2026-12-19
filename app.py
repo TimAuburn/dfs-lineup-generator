@@ -93,6 +93,7 @@ from src.optimizer import (
     SHOWDOWN_QB_MIN_PROJECTION,
     STANDARD_TIER_FLOOR,
     GameScriptBucket,
+    validate_standard_tier_floor,
     classic_gpp_rule_check,
     default_starting_quarterbacks,
     drop_backup_players,
@@ -1332,6 +1333,58 @@ def _collect_strategy_overrides(
         construction_overrides, construction_changed = _construction_controls(preset, preset_cfg)
         overrides.update(construction_overrides)
         changed.extend(construction_changed)
+        short_slate_stack_cap = st.checkbox(
+            "Per-team stack cap",
+            value=bool(preset_cfg.short_slate_stack_cap),
+            key=_preset_key(preset, "short_slate_stack_cap"),
+            help=(
+                "On: one team's stack can fill at most 30% of the batch on slates "
+                "with 4 games or fewer, and at most 40% on larger slates. "
+                "Off: no per-team stack cap. This does not change the overlap clamp."
+            ),
+        )
+        short_slate_overlap_clamp = st.checkbox(
+            "Short-slate 4-player overlap clamp",
+            value=bool(preset_cfg.short_slate_overlap_clamp),
+            key=_preset_key(preset, "short_slate_overlap_clamp"),
+            help=(
+                "On slates with fewer than 10 games, max repeating players above 4 "
+                "are clamped to 4. Turning this off lets the chosen max repeating "
+                "players take effect without turning overlap off."
+            ),
+        )
+        drop_backups = st.checkbox(
+            "Drop backup players",
+            value=bool(preset_cfg.drop_backup_players),
+            key=_preset_key(preset, "drop_backup_players"),
+            help=(
+                "Keep the Sleeper depth-chart leader at each spot. Off leaves "
+                "backup quarterbacks, running backs, receivers, tight ends, and "
+                "kickers in the solve pool."
+            ),
+        )
+        relax_construction = st.checkbox(
+            "Relax construction rules on shortfall",
+            value=bool(preset_cfg.relax_construction),
+            key=_preset_key(preset, "relax_construction"),
+            help=(
+                "On: if the requested batch cannot be built, drop a construction "
+                "rule such as the primary stack or favorite RB+DST and keep going. "
+                "Off: return only strictly compliant lineups and report the shortfall."
+            ),
+        )
+        overrides["short_slate_stack_cap"] = bool(short_slate_stack_cap)
+        overrides["short_slate_overlap_clamp"] = bool(short_slate_overlap_clamp)
+        overrides["drop_backup_players"] = bool(drop_backups)
+        overrides["relax_construction"] = bool(relax_construction)
+        if bool(short_slate_stack_cap) != bool(preset_cfg.short_slate_stack_cap):
+            changed.append("Per-team stack cap")
+        if bool(short_slate_overlap_clamp) != bool(preset_cfg.short_slate_overlap_clamp):
+            changed.append("Short-slate overlap clamp")
+        if bool(drop_backups) != bool(preset_cfg.drop_backup_players):
+            changed.append("Backup players")
+        if bool(relax_construction) != bool(preset_cfg.relax_construction):
+            changed.append("Relax construction")
     else:
         max_tes = _max_te_input(preset, preset_cfg, contest_format)
         overrides["max_tes"] = max_tes
@@ -1677,6 +1730,16 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
         optimizer.max_tes = None if chosen is None else int(chosen)
     if "strict_pass_catcher_cap" in overrides and hasattr(optimizer, "strict_pass_catcher_cap"):
         optimizer.strict_pass_catcher_cap = bool(overrides["strict_pass_catcher_cap"])
+    if "short_slate_stack_cap" in overrides and hasattr(optimizer, "short_slate_stack_cap"):
+        optimizer.short_slate_stack_cap = bool(overrides["short_slate_stack_cap"])
+    if "short_slate_overlap_clamp" in overrides and hasattr(optimizer, "short_slate_overlap_clamp"):
+        optimizer.short_slate_overlap_clamp = bool(overrides["short_slate_overlap_clamp"])
+    if "drop_backup_players" in overrides and hasattr(optimizer, "drop_backup_players"):
+        optimizer.drop_backup_players = bool(overrides["drop_backup_players"])
+    if "relax_construction" in overrides and hasattr(optimizer, "relax_construction"):
+        optimizer.relax_construction = bool(overrides["relax_construction"])
+    if "standard_tier_floor" in overrides and hasattr(optimizer, "standard_tier_floor"):
+        optimizer.standard_tier_floor = int(overrides["standard_tier_floor"])
     if "primary_stack" in overrides and hasattr(optimizer, "primary_stack"):
         optimizer.primary_stack = bool(overrides["primary_stack"])
         optimizer.primary_pass_catchers = int(overrides["primary_pass_catchers"])
@@ -2105,6 +2168,26 @@ with st.sidebar:
         key=_preset_key(preset, "discount_cap"),
         help="Maximum salary for lineups that leave money on the table.",
     )
+    standard_tier_floor = st.number_input(
+        "Standard salary floor",
+        min_value=40_000,
+        max_value=DK_SALARY_CAP,
+        value=int(preset_cfg.standard_tier_floor),
+        step=100,
+        disabled=not enable_tiered_salary,
+        key=_preset_key(preset, "standard_tier_floor"),
+        help=(
+            "Minimum salary for the full-cap tier. Must be at or under the "
+            f"${DK_SALARY_CAP:,} cap. Default is ${STANDARD_TIER_FLOOR:,}."
+        ),
+    )
+    try:
+        standard_tier_floor = validate_standard_tier_floor(
+            int(standard_tier_floor), DK_SALARY_CAP
+        )
+    except ValueError as exc:
+        st.error(str(exc))
+        standard_tier_floor = int(preset_cfg.standard_tier_floor)
     if game_script_buckets is not None and enable_tiered_salary:
         st.caption(
             "Game-script allocation uses each game's salary cap. "
@@ -2117,7 +2200,7 @@ with st.sidebar:
         full_label = "lineup" if full_cap_n == 1 else "lineups"
         discount_label = "lineup" if discount_n == 1 else "lineups"
         st.caption(
-            f"{full_cap_n} {full_label} at ${STANDARD_TIER_FLOOR:,}–${DK_SALARY_CAP:,}; "
+            f"{full_cap_n} {full_label} at ${int(standard_tier_floor):,}–${DK_SALARY_CAP:,}; "
             f"{discount_n} {discount_label} at ${int(discount_floor):,}–${int(discount_cap):,}."
         )
 
@@ -2168,6 +2251,15 @@ with st.sidebar:
     )
 
     st.markdown("### Vegas odds")
+    apply_vegas_adjustments = st.toggle(
+        "Apply Vegas implied-total adjustments",
+        value=bool(preset_cfg.apply_vegas_adjustments),
+        key=_preset_key(preset, "apply_vegas_adjustments"),
+        help=(
+            "Boost or cut RB/WR/TE projections from implied team totals. "
+            "Off keeps the clean projection and does not change weather."
+        ),
+    )
     odds_api_key = get_odds_api_key()
     force_vegas_refresh = st.button("Force Refresh Vegas Odds", key="force_vegas_refresh")
     fetched_lines = fetch_vegas_lines(
@@ -2235,6 +2327,15 @@ with st.sidebar:
         st.warning(warning)
 
     st.markdown("### Weather")
+    apply_weather_adjustments = st.toggle(
+        "Apply weather wind adjustments",
+        value=bool(preset_cfg.apply_weather_adjustments),
+        key=_preset_key(preset, "apply_weather_adjustments"),
+        help=(
+            "Cut QB/WR/TE and kicker projections when outdoor wind is over the "
+            "threshold. Off keeps the clean projection and does not change Vegas."
+        ),
+    )
     force_weather_refresh = st.button("Force Refresh Weather", key="force_weather_refresh")
     weather_pool = st.session_state.player_pool
     fetched_weather = fetch_slate_weather(
@@ -2260,6 +2361,9 @@ with st.sidebar:
     strategy_overrides["tiered_leave_ratio"] = float(leave_money_pct) / 100.0
     strategy_overrides["tiered_discount_floor"] = int(discount_floor)
     strategy_overrides["tiered_discount_cap"] = int(discount_cap)
+    strategy_overrides["standard_tier_floor"] = int(standard_tier_floor)
+    strategy_overrides["apply_vegas_adjustments"] = bool(apply_vegas_adjustments)
+    strategy_overrides["apply_weather_adjustments"] = bool(apply_weather_adjustments)
     strategy_overrides["max_player_exposure"] = (
         float(max_exposure_pct) / 100.0 if use_max_exposure else None
     )
@@ -2280,9 +2384,16 @@ with st.sidebar:
             int(leave_money_pct) != int(round(float(preset_cfg.tiered_leave_ratio) * 100))
             or int(discount_floor) != int(preset_cfg.tiered_discount_floor)
             or int(discount_cap) != int(preset_cfg.tiered_discount_cap)
+            or int(standard_tier_floor) != int(preset_cfg.standard_tier_floor)
         )
     if tiered_changed:
         all_changed.append("Tiered salary")
+    if int(standard_tier_floor) != int(preset_cfg.standard_tier_floor) and not enable_tiered_salary:
+        all_changed.append("Standard salary floor")
+    if bool(apply_vegas_adjustments) != bool(preset_cfg.apply_vegas_adjustments):
+        all_changed.append("Vegas adjustments")
+    if bool(apply_weather_adjustments) != bool(preset_cfg.apply_weather_adjustments):
+        all_changed.append("Weather adjustments")
     if not exclude_inactive:
         all_changed.append("Injuries")
     if all_changed:
@@ -2326,11 +2437,21 @@ extra_setting_rows.append(
         "Excluded" if exclude_inactive else "Included",
     )
 )
-itt_labels = projection_adjustment_labels(st.session_state.player_pool, vegas_lines)
+vegas_on = bool(strategy_overrides.get("apply_vegas_adjustments", True))
+weather_on = bool(strategy_overrides.get("apply_weather_adjustments", True))
+itt_labels = (
+    projection_adjustment_labels(st.session_state.player_pool, vegas_lines)
+    if vegas_on
+    else []
+)
 if itt_labels:
     extra_setting_rows.append(("Vegas ITT", "No adjustment", ", ".join(itt_labels)))
 weather_by_home = st.session_state.weather_by_home or {}
-wind_labels = weather_adjustment_labels(st.session_state.player_pool, weather_by_home)
+wind_labels = (
+    weather_adjustment_labels(st.session_state.player_pool, weather_by_home)
+    if weather_on
+    else []
+)
 if wind_labels:
     extra_setting_rows.append(("Wind weather", "No adjustment", ", ".join(wind_labels)))
 if low_scoring_game:
@@ -2479,22 +2600,26 @@ if view == "Player pool":
         considered = pool
         if exclude_inactive and "Injury" in pool.columns:
             considered = pool.loc[~pool["Injury"].map(is_inactive_injury)].copy()
-        starters = drop_backup_players(considered)
-        starter_ids = set(starters["ID"].astype(str)) if "ID" in starters.columns else set()
-        backup_names = (
-            considered.loc[~considered["ID"].astype(str).isin(starter_ids), "Name"]
-            .astype(str)
-            .drop_duplicates()
-            .tolist()
-            if "ID" in considered.columns
-            else []
-        )
-        if backup_names:
-            preview = ", ".join(backup_names[:4])
-            extra = f" +{len(backup_names) - 4}" if len(backup_names) > 4 else ""
-            st.caption(f"Leaving out {len(backup_names)} backups: {preview}{extra}")
-        elif "DepthOrder" in pool.columns and pd.to_numeric(pool["DepthOrder"], errors="coerce").notna().any():
-            st.caption("No backup players in this pool.")
+        drop_backups = bool(strategy_overrides.get("drop_backup_players", True))
+        if drop_backups:
+            starters = drop_backup_players(considered)
+            starter_ids = set(starters["ID"].astype(str)) if "ID" in starters.columns else set()
+            backup_names = (
+                considered.loc[~considered["ID"].astype(str).isin(starter_ids), "Name"]
+                .astype(str)
+                .drop_duplicates()
+                .tolist()
+                if "ID" in considered.columns
+                else []
+            )
+            if backup_names:
+                preview = ", ".join(backup_names[:4])
+                extra = f" +{len(backup_names) - 4}" if len(backup_names) > 4 else ""
+                st.caption(f"Leaving out {len(backup_names)} backups: {preview}{extra}")
+            elif "DepthOrder" in pool.columns and pd.to_numeric(pool["DepthOrder"], errors="coerce").notna().any():
+                st.caption("No backup players in this pool.")
+        else:
+            st.caption("Backup players stay in this pool.")
     injury_note = (
         f" · {inactive_in_pool} row(s) marked OUT/IR/Doubtful"
         if inactive_in_pool
@@ -2537,8 +2662,22 @@ if view == "Player pool":
         automatic_pool["ProjectionOverride"] = pd.Series(
             pd.NA, index=automatic_pool.index, dtype="Float64"
         )
-    automatic = projections_for_solve(automatic_pool, vegas_lines, weather_by_home)
-    shown = projections_for_solve(pool, vegas_lines, weather_by_home)
+    vegas_on = bool(strategy_overrides.get("apply_vegas_adjustments", True))
+    weather_on = bool(strategy_overrides.get("apply_weather_adjustments", True))
+    automatic = projections_for_solve(
+        automatic_pool,
+        vegas_lines if vegas_on else {},
+        weather_by_home if weather_on else {},
+        apply_vegas=vegas_on,
+        apply_weather=weather_on,
+    )
+    shown = projections_for_solve(
+        pool,
+        vegas_lines if vegas_on else {},
+        weather_by_home if weather_on else {},
+        apply_vegas=vegas_on,
+        apply_weather=weather_on,
+    )
     # The table and the game filter show the same players the optimizer receives
     # from an unchecked game: defenses stay, every other position is left out.
     # Include and Lock on the stored pool are not rewritten.
@@ -2987,7 +3126,15 @@ if generate:
         )
         st.session_state.weather_by_home = solve_weather
         # Current odds and wind, from the clean baseline. Overrides stay as entered.
-        solve_pool = projections_for_solve(working_pool, solve_lines, solve_weather)
+        vegas_on = bool(strategy_overrides.get("apply_vegas_adjustments", True))
+        weather_on = bool(strategy_overrides.get("apply_weather_adjustments", True))
+        solve_pool = projections_for_solve(
+            working_pool,
+            solve_lines if vegas_on else {},
+            solve_weather if weather_on else {},
+            apply_vegas=vegas_on,
+            apply_weather=weather_on,
+        )
         optimizer = get_nfl_optimizer(contest_format)
         optimizer.on_lineup_progress = _on_lineup_progress
         optimizer.set_exclude_inactive(exclude_inactive)
@@ -3038,6 +3185,7 @@ if generate:
                 discount_cap=int(discount_cap),
                 discount_floor=int(discount_floor),
                 standard_cap=DK_SALARY_CAP,
+                standard_floor=int(standard_tier_floor),
             )
         else:
             capacity_plan = SolvePlan()
@@ -3090,6 +3238,7 @@ if generate:
                 standard_cap=DK_SALARY_CAP,
                 discount_cap=int(discount_cap),
                 discount_floor=int(discount_floor),
+                standard_floor=int(standard_tier_floor),
             )
         elif enable_tiered_salary:
             generated = optimize_tiered_salaries(
@@ -3099,6 +3248,7 @@ if generate:
                 standard_cap=DK_SALARY_CAP,
                 discount_cap=int(discount_cap),
                 discount_floor=int(discount_floor),
+                standard_floor=int(standard_tier_floor),
             )
         else:
             generated = optimizer.generate_lineups()
@@ -3167,8 +3317,12 @@ _render_capacity_notice(
     rows=live_setting_rows,
     frame=projections_for_solve(
         working_pool,
-        vegas_lines,
-        st.session_state.weather_by_home or {},
+        vegas_lines if strategy_overrides.get("apply_vegas_adjustments", True) else {},
+        (st.session_state.weather_by_home or {})
+        if strategy_overrides.get("apply_weather_adjustments", True)
+        else {},
+        apply_vegas=bool(strategy_overrides.get("apply_vegas_adjustments", True)),
+        apply_weather=bool(strategy_overrides.get("apply_weather_adjustments", True)),
     ),
 )
 

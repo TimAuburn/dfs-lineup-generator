@@ -72,6 +72,8 @@ from .optimizer import (
     optimize_game_scripts,
     optimize_tiered_salaries,
     overlap_cap_for_slate,
+    slate_overlap_clamp_enabled,
+    slate_stack_cap_enabled,
 )
 from .slate_week import slate_games_from_pool
 
@@ -127,12 +129,17 @@ _SETTING_ATTRS = (
     "jitter_seed",
     "min_salary_cap",
     "max_salary_cap",
+    "standard_tier_floor",
     "enable_qb_stack",
     "stack_pass_catchers",
     "enable_bring_back",
     "bring_back_position",
     "require_wr_in_stack",
     "slate_aware_gpp",
+    "short_slate_stack_cap",
+    "short_slate_overlap_clamp",
+    "drop_backup_players",
+    "relax_construction",
     "flex_positions",
     "max_tes",
     "min_skill_salary",
@@ -198,6 +205,7 @@ class SolvePlan:
     discount_cap: int = 49_500
     discount_floor: int = 48_000
     standard_cap: int = DK_SALARY_CAP
+    standard_floor: int = STANDARD_TIER_FLOOR
     # (game label ``AWAY@HOME``, requested count, salary cap) per game-script bucket.
     buckets: tuple = ()
 
@@ -418,11 +426,13 @@ def cross_lineup_rules_active(optimizer, plan: Optional[SolvePlan] = None) -> bo
     roster = len(getattr(optimizer, "roster_slots", ()) or ())
     repeating = getattr(optimizer, "max_repeating_players", None)
     slate_aware = bool(getattr(optimizer, "slate_aware_gpp", False))
+    overlap_clamp = slate_overlap_clamp_enabled(optimizer)
     if repeating is not None and roster:
         tightened = overlap_cap_for_slate(
             int(repeating),
             _game_count(getattr(optimizer, "_player_df", None)),
             slate_aware,
+            overlap_clamp=overlap_clamp,
         )
         if tightened is not None and int(tightened) < roster - 1:
             return True
@@ -432,7 +442,7 @@ def cross_lineup_rules_active(optimizer, plan: Optional[SolvePlan] = None) -> bo
     minimum = getattr(optimizer, "min_exposure", None)
     if minimum is not None and float(minimum) > 1e-12:
         return True
-    if slate_aware:
+    if slate_stack_cap_enabled(optimizer):
         return True
     kicker = getattr(optimizer, "kicker_max_exposure", None)
     if kicker is not None and float(kicker) < 1.0 - 1e-9:
@@ -547,6 +557,7 @@ def _run(optimizer, plan: SolvePlan, cap: int, *, singles: bool):
                 standard_cap=int(plan.standard_cap),
                 discount_cap=int(plan.discount_cap),
                 discount_floor=int(plan.discount_floor),
+                standard_floor=int(plan.standard_floor),
             )
         else:
             frames = _generate(optimizer, cap)
@@ -579,6 +590,10 @@ def _clear_packing(optimizer) -> None:
         optimizer.max_repeating_players = None
     if hasattr(optimizer, "slate_aware_gpp"):
         optimizer.slate_aware_gpp = False
+    if hasattr(optimizer, "short_slate_stack_cap"):
+        optimizer.short_slate_stack_cap = False
+    if hasattr(optimizer, "short_slate_overlap_clamp"):
+        optimizer.short_slate_overlap_clamp = False
     if hasattr(optimizer, "kicker_max_exposure"):
         optimizer.kicker_max_exposure = None
     optimizer._capacity_singles = True
@@ -588,7 +603,7 @@ def _clear_packing(optimizer) -> None:
 def _window_singles(optimizer, plan: SolvePlan, cap: int):
     """Distinct lineups that fit either tier's salary window."""
     windows = (
-        (STANDARD_TIER_FLOOR, int(plan.standard_cap)),
+        (int(plan.standard_floor), int(plan.standard_cap)),
         (int(plan.discount_floor), int(plan.discount_cap)),
     )
     return _union_searches(
@@ -643,6 +658,10 @@ def _apply_game_script_singles(optimizer) -> None:
         optimizer.bring_back_top = False
     optimizer.require_wr_in_stack = False
     optimizer.slate_aware_gpp = False
+    if hasattr(optimizer, "short_slate_stack_cap"):
+        optimizer.short_slate_stack_cap = False
+    if hasattr(optimizer, "short_slate_overlap_clamp"):
+        optimizer.short_slate_overlap_clamp = False
     optimizer.flex_positions = GAME_SCRIPT_FLEX
     optimizer.exclude_vs_dst = True
     optimizer.set_max_repeating_players(None)
@@ -812,6 +831,7 @@ def _overlap_can_bind(optimizer) -> bool:
         int(repeating),
         _game_count(getattr(optimizer, "_player_df", None)),
         bool(getattr(optimizer, "slate_aware_gpp", False)),
+        overlap_clamp=slate_overlap_clamp_enabled(optimizer),
     )
     return tightened is not None and int(tightened) < roster - 1
 
@@ -960,6 +980,7 @@ def _cache_key(
             "discount_cap": plan.discount_cap,
             "discount_floor": plan.discount_floor,
             "standard_cap": plan.standard_cap,
+            "standard_floor": plan.standard_floor,
             "buckets": list(plan.buckets),
         },
         "cap": int(cap),
