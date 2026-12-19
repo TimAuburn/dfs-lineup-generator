@@ -2106,13 +2106,20 @@ with st.sidebar:
                 )
 
     lo, hi = preset_cfg.lineup_count_range
+    lineup_key = _preset_key(preset, "lineup_count")
+    if lineup_key in st.session_state:
+        try:
+            stored_count = int(st.session_state[lineup_key])
+        except (TypeError, ValueError):
+            stored_count = int(preset_cfg.default_lineup_count)
+        st.session_state[lineup_key] = int(min(max(stored_count, lo), hi))
     lineup_count = st.number_input(
         "Lineups",
         min_value=int(lo),
         max_value=int(hi),
         value=int(min(max(preset_cfg.default_lineup_count, lo), hi)),
         step=1,
-        key=_preset_key(preset, "lineup_count"),
+        key=lineup_key,
         help=f"Preset default: {preset_cfg.default_lineup_count} (range {lo}–{hi}).",
     )
     lineup_overridden = int(lineup_count) != int(preset_cfg.default_lineup_count)

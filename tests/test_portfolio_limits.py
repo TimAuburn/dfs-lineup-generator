@@ -51,8 +51,13 @@ def test_person_key_matches_the_player_pool():
         (0.5, 4, 2),
         (0.4, 6, 2),
         (0.25, 4, 1),
-        (0.5, 1, 0),
-        (0.1, 4, 0),
+        (0.5, 1, 1),
+        (0.4, 1, 1),
+        (0.4, 2, 1),
+        (0.3, 1, 1),
+        (0.3, 2, 1),
+        (0.3, 3, 1),
+        (0.1, 4, 1),
         (0.3, 20, 6),
         (0.0, 4, 0),
         (None, 4, 4),
@@ -61,7 +66,8 @@ def test_person_key_matches_the_player_pool():
 def test_appearances_allowed_is_floor_of_rate_times_requested(rate, total, allowed):
     assert appearances_allowed(rate, total) == allowed
     if rate is not None and rate > 0:
-        assert allowed == math.floor(float(rate) * total + 1e-9)
+        floored = math.floor(float(rate) * total + 1e-9)
+        assert allowed == max(1, min(int(total), floored))
 
 
 def _assert_limits(lineups, *, requested, overlap, exposure, stack_rate=None, stack_spec=()):
@@ -69,12 +75,12 @@ def _assert_limits(lineups, *, requested, overlap, exposure, stack_rate=None, st
     if overlap is not None:
         assert pairwise_overlap(lineups) <= int(overlap)
     if exposure is not None:
-        allowed = math.floor(float(exposure) * requested + 1e-9)
-        assert allowed == appearances_allowed(float(exposure), requested)
+        allowed = appearances_allowed(float(exposure), requested)
+        assert allowed == max(1, min(int(requested), math.floor(float(exposure) * requested + 1e-9)))
         assert all(count <= allowed for count in exposure_counts(lineups).values())
     if stack_rate is not None:
-        allowed = math.floor(float(stack_rate) * requested + 1e-9)
-        assert allowed == appearances_allowed(float(stack_rate), requested)
+        allowed = appearances_allowed(float(stack_rate), requested)
+        assert allowed == max(1, min(int(requested), math.floor(float(stack_rate) * requested + 1e-9)))
         usage = team_stack_counts(lineups, stack_spec)
         assert all(count <= allowed for count in usage.values())
 
@@ -178,21 +184,18 @@ def test_forty_percent_of_six_holds_across_salary_tiers():
     assert all(count <= 2 for count in counts.values())
 
 
-def test_positive_exposure_below_one_lineup_allows_zero_and_names_the_cap():
+def test_positive_exposure_below_one_lineup_still_allows_one_appearance():
     optimizer = NFLClassicOptimizer()
     optimizer.load_from_csv(MOCK_CLASSIC)
     optimizer.set_qb_stack(enabled=False)
     optimizer.set_max_repeating_players(None)
     optimizer.jitter_pct = (0.0, 0.0)
     optimizer.set_exposure_limits(max_exposure_pct=40)
-    with pytest.raises(RuntimeError, match="0 appearances"):
-        optimizer.generate_lineups(2)
-    shortfall = optimizer.last_shortfall
-    assert shortfall is not None
-    assert shortfall.built == 0
-    assert shortfall.requested == 2
-    assert "40%" in shortfall.message
-    assert "below one lineup" in shortfall.message
+    lineups = optimizer.generate_lineups(2)
+    assert appearances_allowed(0.40, 2) == 1
+    assert len(lineups) == 2
+    assert optimizer.last_shortfall is None
+    assert all(count <= 1 for count in exposure_counts(lineups).values())
 
 
 def test_infeasible_overlap_returns_fewer_lineups_and_names_the_limit():
