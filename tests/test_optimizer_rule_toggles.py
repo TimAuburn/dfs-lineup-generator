@@ -97,6 +97,54 @@ def _two_game_pool() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _dominant_stack_pool() -> pd.DataFrame:
+    """Two-game pool where the KC stack is clearly the highest projection."""
+    pool = _two_game_pool()
+    kc = pool["TeamAbbrev"].eq("KC")
+    pool.loc[kc, "Projection"] = pool.loc[kc, "Projection"] + 20.0
+    pool.loc[kc, "AvgPointsPerGame"] = pool.loc[kc, "AvgPointsPerGame"] + 20.0
+    return pool
+
+
+def _two_qb_pool() -> pd.DataFrame:
+    """Two games and exactly two playable quarterbacks, with a deep skill pool."""
+    games = {
+        "KC": _game("KC", "BUF"),
+        "BUF": _game("KC", "BUF"),
+        "PHI": _game("PHI", "DAL"),
+        "DAL": _game("PHI", "DAL"),
+    }
+    rows = []
+    pid = 1
+    for team, has_qb in (("KC", True), ("BUF", False), ("PHI", True), ("DAL", False)):
+        skill = []
+        if has_qb:
+            skill.append(("QB", 1, 7200, 22.0))
+        skill.extend(
+            (
+                ("RB", 4, 5400, 13.0),
+                ("WR", 5, 4600, 11.0),
+                ("TE", 2, 3600, 8.0),
+                ("DST", 1, 2700, 6.0),
+            )
+        )
+        for pos, count, salary, fppg in skill:
+            for index in range(count):
+                rows.append(
+                    _row(
+                        pos,
+                        f"{team} {pos}{index + 1}",
+                        pid,
+                        team,
+                        salary - index * 100,
+                        fppg - index * 0.2,
+                        games[team],
+                    )
+                )
+                pid += 1
+    return pd.DataFrame(rows)
+
+
 def _tight_overlap_pool() -> pd.DataFrame:
     """Two games and 13 players. Any two Classic lineups share at least 5 players."""
     games = {
@@ -205,7 +253,7 @@ def test_preset_defaults_keep_the_six_controls_on_their_current_values():
             config_with_overrides(large, lineup_count=20, overrides={}),
         )
     )
-    assert shown["Short-slate stack cap"] == "On"
+    assert shown["Per-team stack cap"] == "On"
     assert shown["Short-slate overlap clamp"] == "On"
     assert shown["Backup players"] == "Dropped"
     assert shown["Relax construction on shortfall"] == "On"
@@ -245,7 +293,7 @@ def test_apply_preset_copies_the_new_controls_and_overrides_show_in_the_table():
         setting: (default, value)
         for setting, default, value in format_settings_comparison(large, actual)
     }
-    assert compared["Short-slate stack cap"] == ("On", "Off")
+    assert compared["Per-team stack cap"] == ("On", "Off")
     assert compared["Short-slate overlap clamp"] == ("On", "Off")
     assert compared["Backup players"] == ("Dropped", "Kept")
     assert compared["Relax construction on shortfall"] == ("On", "Off")
@@ -260,7 +308,9 @@ def test_short_slate_overlap_and_stack_cap_toggle_independently():
     assert overlap_cap_for_slate(6, 2, True) == 4
     assert overlap_cap_for_slate(6, 2, True, overlap_clamp=False) == 6
     assert stack_exposure_for_slate(2, True) == pytest.approx(0.30)
-    assert stack_exposure_for_slate(2, True, short_slate_cap=False) == pytest.approx(0.40)
+    assert stack_exposure_for_slate(6, True) == pytest.approx(0.40)
+    assert stack_exposure_for_slate(2, True, short_slate_cap=False) is None
+    assert stack_exposure_for_slate(6, True, short_slate_cap=False) is None
 
     overlap_pool = _tight_overlap_pool()
     clamped = _gpp_optimizer(
@@ -277,7 +327,7 @@ def test_short_slate_overlap_and_stack_cap_toggle_independently():
         clamped_lineups = []
     assert clamped.last_game_count == 2
     assert clamped.last_overlap_cap == 4
-    assert clamped.last_stack_exposure == pytest.approx(0.40)
+    assert clamped.last_stack_exposure is None
     if len(clamped_lineups) >= 2:
         assert _max_shared(clamped_lineups) <= 4
     else:
@@ -293,12 +343,13 @@ def test_short_slate_overlap_and_stack_cap_toggle_independently():
     )
     open_lineups = open_overlap.generate_lineups()
     assert open_overlap.last_overlap_cap == 6
-    assert open_overlap.last_stack_exposure == pytest.approx(0.40)
+    assert open_overlap.last_stack_exposure is None
     assert len(open_lineups) == 2
     assert 5 <= _max_shared(open_lineups) <= 6
 
+    stacked_pool = _dominant_stack_pool()
     stacked_on = _gpp_optimizer(
-        pool, repeating=8, stack_cap=True, overlap_clamp=False, lineup_count=10
+        stacked_pool, repeating=8, stack_cap=True, overlap_clamp=False, lineup_count=10
     )
     stacked_on_lineups = stacked_on.generate_lineups()
     assert stacked_on.last_overlap_cap == 8
@@ -307,22 +358,44 @@ def test_short_slate_overlap_and_stack_cap_toggle_independently():
     assert _max_team_stacks(stacked_on_lineups) <= 3
 
     stacked = _gpp_optimizer(
-        pool, repeating=8, stack_cap=False, overlap_clamp=False, lineup_count=10
+        stacked_pool, repeating=8, stack_cap=False, overlap_clamp=False, lineup_count=10
     )
     stacked_lineups = stacked.generate_lineups()
     assert stacked.last_overlap_cap == 8
-    assert stacked.last_stack_exposure == pytest.approx(0.40)
+    assert stacked.last_stack_exposure is None
     assert stacked_lineups
     assert _max_team_stacks(stacked_lineups) > 3
 
     both_off = _gpp_optimizer(
-        pool, repeating=8, stack_cap=False, overlap_clamp=False, lineup_count=10
+        stacked_pool, repeating=8, stack_cap=False, overlap_clamp=False, lineup_count=10
     )
     both_lineups = both_off.generate_lineups()
     assert both_off.last_overlap_cap == 8
-    assert both_off.last_stack_exposure == pytest.approx(0.40)
+    assert both_off.last_stack_exposure is None
     assert both_lineups
     assert _max_team_stacks(both_lineups) > 3
+
+
+def test_two_qb_pool_builds_twenty_lineups_when_stack_cap_is_off():
+    pool = _two_qb_pool()
+    assert pool.loc[pool["Position"].eq("QB"), "Name"].nunique() == 2
+    capped = _gpp_optimizer(
+        pool, repeating=8, stack_cap=True, overlap_clamp=False, lineup_count=20
+    )
+    try:
+        capped_lineups = capped.generate_lineups()
+    except RuntimeError:
+        capped_lineups = []
+    assert capped.last_game_count == 2
+    assert capped.last_stack_exposure == pytest.approx(0.30)
+    assert len(capped_lineups) < 20
+
+    opened = _gpp_optimizer(
+        pool, repeating=8, stack_cap=False, overlap_clamp=False, lineup_count=20
+    )
+    opened_lineups = opened.generate_lineups()
+    assert opened.last_stack_exposure is None
+    assert len(opened_lineups) == 20
 
 
 def test_backup_player_filter_keeps_backups_when_off():
@@ -630,7 +703,7 @@ def test_large_gpp_ui_shows_the_new_controls():
     at.run(timeout=90)
     assert not at.exception
     labels = [box.label for box in at.checkbox]
-    assert "Short-slate 30% team stack cap" in labels
+    assert "Per-team stack cap" in labels
     assert "Short-slate 4-player overlap clamp" in labels
     assert "Drop backup players" in labels
     assert "Relax construction rules on shortfall" in labels
@@ -640,7 +713,7 @@ def test_large_gpp_ui_shows_the_new_controls():
     salary_labels = [item.label for item in at.number_input]
     assert "Standard salary floor" in salary_labels
     stack = next(
-        box for box in at.checkbox if box.label == "Short-slate 30% team stack cap"
+        box for box in at.checkbox if box.label == "Per-team stack cap"
     )
     overlap = next(
         box for box in at.checkbox if box.label == "Short-slate 4-player overlap clamp"
@@ -672,4 +745,4 @@ def test_large_gpp_ui_shows_the_new_controls():
     stack.uncheck()
     at.run(timeout=90)
     assert not at.exception
-    assert any("Short-slate stack cap" in str(item.value) for item in at.info)
+    assert any("Per-team stack cap" in str(item.value) for item in at.info)

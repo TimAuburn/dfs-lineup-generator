@@ -442,7 +442,7 @@ def cross_lineup_rules_active(optimizer, plan: Optional[SolvePlan] = None) -> bo
     minimum = getattr(optimizer, "min_exposure", None)
     if minimum is not None and float(minimum) > 1e-12:
         return True
-    if slate_aware or slate_stack_cap_enabled(optimizer):
+    if slate_stack_cap_enabled(optimizer):
         return True
     kicker = getattr(optimizer, "kicker_max_exposure", None)
     if kicker is not None and float(kicker) < 1.0 - 1e-9:

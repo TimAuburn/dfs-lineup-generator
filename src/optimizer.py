@@ -462,16 +462,16 @@ def stack_exposure_for_slate(
 ) -> Optional[float]:
     """Limit how often one team's double stack can repeat across the batch.
 
-    ``short_slate_cap`` defaults to ``slate_aware``. When it is off, a short
-    slate uses the ordinary 40% slate-aware cap (or no cap when slate-aware
-    stacking is off) instead of the 30% short-slate cap.
+    ``short_slate_cap`` defaults to ``slate_aware``. When the cap is on, a
+    slate with 4 games or fewer uses 30% and a larger slate uses 40%. When
+    the cap is off, there is no per-team stack exposure limit.
     """
     cap_on = bool(slate_aware) if short_slate_cap is None else bool(short_slate_cap)
-    if cap_on and int(n_games) <= SHORT_SLATE_GAME_LIMIT:
+    if not cap_on:
+        return None
+    if int(n_games) <= SHORT_SLATE_GAME_LIMIT:
         return SHORT_SLATE_STACK_EXPOSURE
-    if slate_aware:
-        return DEFAULT_STACK_EXPOSURE
-    return None
+    return DEFAULT_STACK_EXPOSURE
 
 
 def slate_overlap_clamp_enabled(optimizer) -> bool:
@@ -483,7 +483,7 @@ def slate_overlap_clamp_enabled(optimizer) -> bool:
 
 
 def slate_stack_cap_enabled(optimizer) -> bool:
-    """True when this optimizer applies the short-slate 30% team-stack cap."""
+    """True when this optimizer applies the per-team stack exposure cap."""
     flag = getattr(optimizer, "short_slate_stack_cap", None)
     if flag is None:
         return bool(getattr(optimizer, "slate_aware_gpp", False))

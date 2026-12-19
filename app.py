@@ -1334,13 +1334,13 @@ def _collect_strategy_overrides(
         overrides.update(construction_overrides)
         changed.extend(construction_changed)
         short_slate_stack_cap = st.checkbox(
-            "Short-slate 30% team stack cap",
+            "Per-team stack cap",
             value=bool(preset_cfg.short_slate_stack_cap),
             key=_preset_key(preset, "short_slate_stack_cap"),
             help=(
-                "On slates with 4 games or fewer, one team's stack can fill at most "
-                "30% of the batch. Turning this off leaves the ordinary slate-aware "
-                "stack exposure in place and does not change the overlap clamp."
+                "On: one team's stack can fill at most 30% of the batch on slates "
+                "with 4 games or fewer, and at most 40% on larger slates. "
+                "Off: no per-team stack cap. This does not change the overlap clamp."
             ),
         )
         short_slate_overlap_clamp = st.checkbox(
@@ -1378,7 +1378,7 @@ def _collect_strategy_overrides(
         overrides["drop_backup_players"] = bool(drop_backups)
         overrides["relax_construction"] = bool(relax_construction)
         if bool(short_slate_stack_cap) != bool(preset_cfg.short_slate_stack_cap):
-            changed.append("Short-slate stack cap")
+            changed.append("Per-team stack cap")
         if bool(short_slate_overlap_clamp) != bool(preset_cfg.short_slate_overlap_clamp):
             changed.append("Short-slate overlap clamp")
         if bool(drop_backups) != bool(preset_cfg.drop_backup_players):

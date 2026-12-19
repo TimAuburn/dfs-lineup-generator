@@ -97,6 +97,7 @@ class PresetConfig:
     # Fewer than 10 games tightens the repeating-player cap; 4 games lowers stack exposure.
     slate_aware_gpp: bool = False
     # Independent short-slate rules. Large-Field GPP turns both on with slate_aware_gpp.
+    # When the stack cap is on: 30% on <=4-game slates, 40% otherwise. Off: no cap.
     short_slate_stack_cap: bool = False
     short_slate_overlap_clamp: bool = False
     # Classic drops backup skill players. Off keeps them in the solve pool.
@@ -521,7 +522,7 @@ def format_preset_summary(config: PresetConfig) -> List[Tuple[str, str]]:
         rows.append(("Exclude vs DST", "Yes" if config.exclude_vs_dst else "No"))
         rows.append(
             (
-                "Short-slate stack cap",
+                "Per-team stack cap",
                 "On" if config.short_slate_stack_cap else "Off",
             )
         )
