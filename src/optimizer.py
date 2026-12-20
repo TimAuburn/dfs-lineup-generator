@@ -666,6 +666,57 @@ def _ownership_fraction(raw: object) -> Optional[float]:
     return value
 
 
+def _player_max_exposure_rates(frame: Optional[pd.DataFrame]) -> Dict[tuple, float]:
+    """Person key to an explicit Max Exp % fraction. Blank cells are omitted."""
+    found: Dict[tuple, float] = {}
+    if frame is None or frame.empty or "MaxExposure" not in frame.columns or "Name" not in frame.columns:
+        return found
+    team_col = "TeamAbbrev" if "TeamAbbrev" in frame.columns else "Team"
+    teams = frame[team_col] if team_col in frame.columns else [""] * len(frame)
+    positions = frame["Position"] if "Position" in frame.columns else [None] * len(frame)
+    for name, team, position, raw in zip(frame["Name"], teams, positions, frame["MaxExposure"]):
+        rate = _ownership_fraction(raw)
+        if rate is None:
+            continue
+        key = person_key(name, team, position)
+        if key[0]:
+            found[key] = min(1.0, max(0.0, float(rate)))
+    return found
+
+
+def _lock_max_exposure_note(frame: Optional[pd.DataFrame]) -> Optional[str]:
+    """Lock wins over Max Exp % below 100. The note names the players."""
+    if frame is None or frame.empty or "Lock" not in frame.columns or "MaxExposure" not in frame.columns:
+        return None
+    names: List[str] = []
+    seen = set()
+    team_col = "TeamAbbrev" if "TeamAbbrev" in frame.columns else "Team"
+    teams = frame[team_col] if team_col in frame.columns else [""] * len(frame)
+    positions = frame["Position"] if "Position" in frame.columns else [None] * len(frame)
+    for name, team, position, lock, raw in zip(
+        frame["Name"], teams, positions, frame["Lock"], frame["MaxExposure"]
+    ):
+        locked = lock is True or str(lock).strip().casefold() in {"1", "true", "yes", "y"}
+        if not locked:
+            continue
+        rate = _ownership_fraction(raw)
+        if rate is None or float(rate) >= 1.0 - 1e-12:
+            continue
+        key = person_key(name, team, position)
+        if not key[0] or key in seen:
+            continue
+        seen.add(key)
+        names.append(str(name).strip() or key[0])
+    if not names:
+        return None
+    listed = names[0] if len(names) == 1 else ", ".join(names)
+    verb = "is" if len(names) == 1 else "are"
+    return (
+        f"{listed} {verb} locked, so Max Exp % below 100 does not drop the lock. "
+        "Locked players stay in every generated lineup."
+    )
+
+
 def apply_projection_jitter(
     df: pd.DataFrame,
     *,
@@ -851,6 +902,10 @@ class BaseNFLOptimizer:
         # Optional UI hook. None leaves generation unchanged. The argument is
         # how many lineups this portfolio has produced in the current attempt.
         self.on_lineup_progress: Optional[Callable[[int], None]] = None
+        # Set when a lock is kept even though Max Exp % is below 100.
+        self.last_lock_exposure_note: Optional[str] = None
+        # Capacity attribution turns per-player Max Exp % off with the global cap.
+        self._ignore_player_max_exposure: bool = False
 
     def set_locked_players(self, player_ids: Optional[Sequence[str]]) -> None:
         """Force these player IDs into the lineup. Empty clears the locks."""
@@ -1183,10 +1238,12 @@ class BaseNFLOptimizer:
         showdown = ContestFormat(self.contest_format) is ContestFormat.SHOWDOWN
         exposure = self.max_exposure
         kicker = getattr(self, "kicker_max_exposure", None)
+        player_rates = self._player_max_rates()
         enforce_overlap = overlap is not None and (showdown or int(overlap) < 1)
         # Every batch, including the first tier and a single Classic solve.
         # pydfs allows one extra lineup when the percentage is not a whole number.
-        enforce_exposure = exposure is not None
+        # A blank Max Exp % leaves this equal to the global cap alone.
+        enforce_exposure = exposure is not None or bool(player_rates)
         enforce_kicker = bool(showdown and kicker is not None)
         self._note_min_pool(pydfs_optimizer, portfolio_size)
         min_remaining, min_groups = self._min_batch_state(
@@ -1201,8 +1258,23 @@ class BaseNFLOptimizer:
         if not (enforce_overlap or enforce_exposure or enforce_kicker or enforce_min or relax_min):
             return
         allowance: Dict[tuple, int] = {}
-        default_allowed = appearances_allowed(exposure, portfolio_size) if enforce_exposure else None
+        default_allowed = (
+            appearances_allowed(exposure, portfolio_size) if exposure is not None else None
+        )
         locked_keys = self._exposure_lock_keys(players)
+        if player_rates:
+            for player in players:
+                key = player_person_key(player)
+                if not key[0] or key in allowance:
+                    continue
+                allowed = self._person_allowed_appearances(
+                    key,
+                    portfolio_size,
+                    default_allowed,
+                    player_rates,
+                )
+                if allowed is not None:
+                    allowance[key] = allowed
         if enforce_kicker:
             kicker_allowed = appearances_allowed(float(kicker), portfolio_size)
             for player in players:
@@ -1212,10 +1284,11 @@ class BaseNFLOptimizer:
                 key = player_person_key(player)
                 if key in locked_keys:
                     continue
-                if default_allowed is None:
+                current = allowance.get(key, default_allowed)
+                if current is None:
                     allowance[key] = kicker_allowed
                 else:
-                    allowance[key] = min(default_allowed, kicker_allowed)
+                    allowance[key] = min(int(current), kicker_allowed)
         used: Dict[tuple, int] = {}
         history = []
         for frame in prior_frames:
@@ -1236,16 +1309,17 @@ class BaseNFLOptimizer:
                 used,
                 batch_size,
                 portfolio_size,
-                default_allowed if enforce_exposure else None,
+                default_allowed if exposure is not None else None,
                 kicker if enforce_kicker else None,
                 locked_keys,
+                player_rates,
             )
         prior_count = len(prior_frames)
         pydfs_optimizer._portfolio_limits = PortfolioRuleState(
             portfolio_size=portfolio_size,
             overlap_cap=None if overlap is None else int(overlap),
             enforce_overlap=enforce_overlap,
-            default_allowed=default_allowed if enforce_exposure or enforce_kicker else None,
+            default_allowed=default_allowed if (exposure is not None or enforce_kicker) else None,
             allowance=allowance,
             prior_used=used,
             prior_history=history,
@@ -1271,19 +1345,22 @@ class BaseNFLOptimizer:
         default_allowed: Optional[int],
         kicker_rate: Optional[float],
         locked_keys: Optional[set] = None,
+        player_rates: Optional[Mapping[tuple, float]] = None,
     ) -> None:
         """Set each player's pydfs rate so that strategy cannot beat the floor.
 
         The identity rule is the combined captain/flex count. This fraction
         stops a single row, and the first batch, from using pydfs's extra lineup.
         A locked player stays at 100%. pydfs would otherwise drop the lock
-        once the batch rate is reached.
+        once the batch rate is reached. An explicit Max Exp % replaces the
+        global cap for that person, including a looser cap.
         """
         kicker_allowed = (
             None
             if kicker_rate is None
             else appearances_allowed(float(kicker_rate), portfolio_size)
         )
+        rates = dict(player_rates or {})
         exempt = locked_keys if locked_keys is not None else self._exposure_lock_keys(players)
         for player in players:
             key = player_person_key(player)
@@ -1291,7 +1368,15 @@ class BaseNFLOptimizer:
                 player.max_exposure = 1.0
                 continue
             remaining_caps: List[int] = []
-            if default_allowed is not None:
+            person_allowed = self._person_allowed_appearances(
+                key,
+                portfolio_size,
+                default_allowed,
+                rates,
+            )
+            if person_allowed is not None:
+                remaining_caps.append(int(person_allowed) - int(used.get(key, 0)))
+            elif default_allowed is not None:
                 remaining_caps.append(int(default_allowed) - int(used.get(key, 0)))
             if kicker_allowed is not None and self._player_is_kicker(player):
                 remaining_caps.append(int(kicker_allowed) - int(used.get(key, 0)))
@@ -1299,6 +1384,21 @@ class BaseNFLOptimizer:
                 continue
             rate = solver_rate_for_remaining(min(remaining_caps), batch_size)
             current = player.max_exposure
+            if key in rates:
+                # Captain % and the kicker cap may already be tighter than the
+                # global load. Do not raise those. A looser Max Exp % may raise
+                # a player who still has the global rate.
+                if (
+                    current is not None
+                    and (
+                        self.max_exposure is None
+                        or abs(float(current) - float(self.max_exposure)) > 1e-9
+                    )
+                    and float(current) < rate
+                ):
+                    continue
+                player.max_exposure = rate
+                continue
             if current is None or current > rate:
                 player.max_exposure = rate
 
@@ -1517,6 +1617,8 @@ class BaseNFLOptimizer:
             return True
         if getattr(self, "kicker_max_exposure", None) is not None:
             return True
+        if self._player_max_rates():
+            return True
         return False
 
     def _eligible_identities(self) -> List[tuple]:
@@ -1634,16 +1736,47 @@ class BaseNFLOptimizer:
                 self._min_allowed[key] = min(int(current), int(allowance))
 
     def _identity_allowance(self, player: Player, portfolio_size: int) -> Optional[int]:
-        """Identity cap from the global max and a kicker cap. Captain % is not an identity cap."""
+        """Identity cap from the player max, the global max, and a kicker cap.
+
+        Captain % is not an identity cap. An explicit Max Exp % replaces the
+        global max for that person.
+        """
         caps: List[int] = []
-        if self.max_exposure is not None:
-            caps.append(appearances_allowed(self.max_exposure, portfolio_size))
+        key = player_person_key(player)
+        allowed = self._person_allowed_appearances(
+            key,
+            portfolio_size,
+            None if self.max_exposure is None else appearances_allowed(self.max_exposure, portfolio_size),
+            self._player_max_rates(),
+        )
+        if allowed is not None:
+            caps.append(allowed)
         kicker = getattr(self, "kicker_max_exposure", None)
         if kicker is not None and self._player_is_kicker(player):
             caps.append(appearances_allowed(float(kicker), portfolio_size))
         if not caps:
             return None
         return min(caps)
+
+    def _player_max_rates(self) -> Dict[tuple, float]:
+        """Explicit per-player Max Exp % values. Empty when every cell is blank."""
+        if getattr(self, "_capacity_singles", False) or getattr(
+            self, "_ignore_player_max_exposure", False
+        ):
+            return {}
+        return _player_max_exposure_rates(self._player_df)
+
+    def _person_allowed_appearances(
+        self,
+        key: tuple,
+        portfolio_size: int,
+        default_allowed: Optional[int],
+        player_rates: Mapping[tuple, float],
+    ) -> Optional[int]:
+        """Appearances this person may take. ``None`` means no player cap."""
+        if key in player_rates:
+            return appearances_allowed(player_rates[key], portfolio_size)
+        return default_allowed
 
     def _min_batch_state(
         self,
@@ -2606,6 +2739,7 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             self.portfolio_size = count
             self._reset_min_tracking()
             self._reset_construction_tracking()
+        self.last_lock_exposure_note = _lock_max_exposure_note(self._player_df)
         prior = self._prior_frames(existing_lineups)
         self._active_prior_lineups = prior
         self._active_batch_size = count
@@ -3906,6 +4040,7 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
             self._reset_min_tracking()
             self._ownership_cap_note = None
             self.last_construction_report = None
+        self.last_lock_exposure_note = _lock_max_exposure_note(self._player_df)
         cause = self._showdown_pre_solve_cause()
         if cause:
             message = self._remember_rule_shortfall(count, 0, cause)

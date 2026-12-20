@@ -138,7 +138,10 @@ from src.slate_games import (
 from src.player_pool import (
     apply_pool_edits,
     carry_choices,
+    clear_max_exposure_overrides,
     clear_projection_overrides,
+    lock_max_exposure_note,
+    max_exposure_override_count,
     collapse_for_editor,
     filter_editor_frame,
     game_choices,
@@ -2476,6 +2479,15 @@ if low_scoring_game:
             else f"{int(round(exposure_cap * 100))}% (game total ≤ 38.5)",
         )
     )
+override_count = max_exposure_override_count(st.session_state.get("player_pool"))
+if override_count:
+    extra_setting_rows.append(
+        (
+            "Per-player max exposure",
+            "None",
+            f"{override_count} player" + ("" if override_count == 1 else "s"),
+        )
+    )
 live_setting_rows = format_settings_comparison(
     preset_cfg,
     actual_cfg,
@@ -2513,8 +2525,8 @@ if view == "Player pool":
         else "Official DraftKings NFL Classic salary export (DKSalaries.csv)."
     )
     st.caption(
-        "Load the salary file here. Include, captain, ownership, lock, and projection "
-        "are saved with the pool and used when you generate lineups."
+        "Load the salary file here. Include, captain, projected ownership, max exposure, "
+        "lock, and projection are saved with the pool and used when you generate lineups."
     )
     # Stable across formats. A format-specific key would drop the file on the
     # rerun that applies auto-detect, and the two keys would collide.
@@ -2755,9 +2767,10 @@ if view == "Player pool":
             "Reset to automatic",
             key="pool_reset_projections",
             help=(
-                "Drop pinned projections for the players on screen. "
-                "A number you type stays, even when it matches the automatic projection, "
-                "until you change that cell or reset it."
+                "Drop pinned projections and Max Exp % for the players on screen. "
+                "A projection you type stays, even when it matches the automatic projection, "
+                "until you change that cell or reset it. "
+                "A blank Max Exp % uses the global Max exposure %."
             ),
         )
     if include_shown or remove_shown:
@@ -2775,10 +2788,11 @@ if view == "Player pool":
         st.session_state.pool_clear_filters = True
         st.rerun()
     if reset_shown:
-        st.session_state.player_pool = clear_projection_overrides(pool, visible_players)
+        cleared = clear_projection_overrides(pool, visible_players)
+        st.session_state.player_pool = clear_max_exposure_overrides(cleared, visible_players)
         # The editor widget will not accept a rewritten edited_rows payload.
-        # A new generation drops the replayed projection cells. Include, lock,
-        # and captain edits are already stored on the pool rows.
+        # A new generation drops the replayed projection and Max Exp % cells.
+        # Include, lock, captain, and Proj Own % edits are already stored on the pool rows.
         st.session_state["player_editor_generation"] = (
             int(st.session_state.get("player_editor_generation", 0)) + 1
         )
@@ -2786,9 +2800,12 @@ if view == "Player pool":
     if visible_players.empty:
         st.info("No players match these filters.")
         st.stop()
-    editable = {"Include", "Lock", "Projection", "Ownership %"}
+    editable = {"Include", "Lock", "Projection", "Ownership %", "Max Exp %"}
     if is_showdown:
         editable.update({"Captain", "Captain %"})
+    lock_note = lock_max_exposure_note(pool)
+    if lock_note:
+        st.warning(lock_note)
     edited_players = st.data_editor(
         visible_players,
         width="stretch",
@@ -2823,11 +2840,27 @@ if view == "Player pool":
                 help="Force this player into the lineup, including a cash punt under the salary floor.",
             ),
             "Ownership %": st.column_config.NumberColumn(
-                "Ownership %",
+                "Proj Own %",
                 format="%.1f",
                 min_value=0.0,
                 max_value=100.0,
-                help="Leave blank when you do not want an ownership number for this player.",
+                help=(
+                    "Projected field ownership %. This is the share of contest lineups "
+                    "expected to roster the player. The cumulative ownership cap uses "
+                    "these numbers. It is not your own lineup exposure."
+                ),
+            ),
+            "Max Exp %": st.column_config.NumberColumn(
+                "Max Exp %",
+                format="%.0f",
+                min_value=0.0,
+                max_value=100.0,
+                help=(
+                    "Most lineups this player may appear in, as a percent of the "
+                    "lineups you generate. Leave blank to use the global Max exposure %. "
+                    "0 keeps the player out of generated lineups. On Showdown, captain "
+                    "and flex count together. A lock still keeps the player in every lineup."
+                ),
             ),
             "AvgPointsPerGame": st.column_config.NumberColumn(
                 "DraftKings",
@@ -3055,6 +3088,9 @@ with st.container(border=True):
                 "Game total is 38.5 or lower, so a kicker can be captain with a 10% exposure cap."
             )
     _render_settings_comparison(live_setting_rows)
+    lock_note = lock_max_exposure_note(st.session_state.get("player_pool"))
+    if lock_note:
+        st.warning(lock_note)
 
 if pool is None:
     _paint_exports()
@@ -3278,6 +3314,11 @@ if generate:
         construction_report = getattr(optimizer, "last_construction_report", None)
         if construction_report is not None and construction_report.message:
             limit_parts.append(construction_report.message)
+        lock_note = getattr(optimizer, "last_lock_exposure_note", None) or lock_max_exposure_note(
+            st.session_state.get("player_pool")
+        )
+        if lock_note:
+            limit_parts.append(lock_note)
         construction_applied = (
             None if construction_report is None else construction_report.applied
         )

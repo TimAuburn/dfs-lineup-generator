@@ -110,6 +110,7 @@ _FINGERPRINT_COLUMNS = (
     "Captain",
     "CaptainExposure",
     "Ownership",
+    "MaxExposure",
     "DepthOrder",
     "DepthPosition",
     "Injury",
@@ -438,6 +439,8 @@ def cross_lineup_rules_active(optimizer, plan: Optional[SolvePlan] = None) -> bo
             return True
     exposure = getattr(optimizer, "max_exposure", None)
     if exposure is not None and float(exposure) < 1.0 - 1e-9:
+        return True
+    if _player_max_exposure_active(optimizer):
         return True
     minimum = getattr(optimizer, "min_exposure", None)
     if minimum is not None and float(minimum) > 1e-12:
@@ -836,9 +839,21 @@ def _overlap_can_bind(optimizer) -> bool:
     return tightened is not None and int(tightened) < roster - 1
 
 
+def _player_max_exposure_active(optimizer) -> bool:
+    """True when any player has Max Exp % below 100."""
+    rates = getattr(optimizer, "_player_max_rates", None)
+    if callable(rates):
+        found = rates()
+    else:
+        found = {}
+    return any(float(rate) < 1.0 - 1e-9 for rate in found.values())
+
+
 def _exposure_can_bind(optimizer) -> bool:
     exposure = getattr(optimizer, "max_exposure", None)
     if exposure is not None and float(exposure) < 1.0 - 1e-9:
+        return True
+    if _player_max_exposure_active(optimizer):
         return True
     kicker = getattr(optimizer, "kicker_max_exposure", None)
     return kicker is not None and float(kicker) < 1.0 - 1e-9
@@ -871,6 +886,8 @@ def _relax_exposure(optimizer) -> None:
     optimizer.max_exposure = None
     if hasattr(optimizer, "kicker_max_exposure"):
         optimizer.kicker_max_exposure = None
+    if hasattr(optimizer, "_ignore_player_max_exposure"):
+        optimizer._ignore_player_max_exposure = True
 
 
 def _relax_locks(optimizer) -> None:

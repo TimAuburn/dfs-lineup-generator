@@ -15,6 +15,7 @@ CHOICE_COLUMNS = (
     "ProjectionOverride",
     "Ownership",
     "CaptainExposure",
+    "MaxExposure",
 )
 # Optional DraftKings scoring columns. Present only after that adapter runs.
 # The editor keeps them so a later whitelist cannot drop the pool contract.
@@ -120,12 +121,14 @@ def apply_pool_edits(
     *,
     showdown: bool,
 ) -> pd.DataFrame:
-    """Write include, captain, lock, ownership, captain share, and projection onto every salary row.
+    """Write include, captain, lock, ownership, max exposure, captain share, and projection onto every salary row.
 
     ``displayed`` is the table the editor was given. A projection cell that
     comes back unchanged does not touch ``ProjectionOverride``, including when
     a pinned number happens to equal the new automatic projection. A different
     number replaces the pin. Only ``clear_projection_overrides`` removes one.
+    The editor column stays ``Ownership %``. The page labels that column
+    ``Proj Own %``.
     """
     updated = pool.copy()
     if updated.empty or edited is None or edited.empty:
@@ -137,6 +140,8 @@ def apply_pool_edits(
         updated["ProjectionOverride"] = pd.Series(pd.NA, index=updated.index, dtype="Float64")
     if "Ownership" not in updated.columns:
         updated["Ownership"] = pd.Series(pd.NA, index=updated.index, dtype="Float64")
+    if "MaxExposure" not in updated.columns:
+        updated["MaxExposure"] = pd.Series(pd.NA, index=updated.index, dtype="Float64")
     if showdown and "CaptainExposure" not in updated.columns:
         updated["CaptainExposure"] = pd.Series(pd.NA, index=updated.index, dtype="Float64")
     if "Projection" not in updated.columns:
@@ -159,6 +164,9 @@ def apply_pool_edits(
         updated.loc[mask, "Lock"] = lock
         ownership = _percent_to_fraction(edit.get("Ownership %"))
         updated.loc[mask, "Ownership"] = pd.NA if pd.isna(ownership) else ownership
+        if "Max Exp %" in edited.columns:
+            max_exposure = _max_exposure_fraction(edit.get("Max Exp %"))
+            updated.loc[mask, "MaxExposure"] = pd.NA if pd.isna(max_exposure) else max_exposure
         if showdown:
             captain_rate = _percent_to_fraction(edit.get("Captain %"))
             updated.loc[mask, "CaptainExposure"] = (
@@ -172,6 +180,85 @@ def apply_pool_edits(
         if shown is None or abs(float(projection) - float(shown)) >= 0.011:
             updated.loc[mask, "ProjectionOverride"] = float(projection)
     return updated
+
+
+def clear_max_exposure_overrides(pool: pd.DataFrame, shown: pd.DataFrame) -> pd.DataFrame:
+    """Drop per-player Max Exp % for the players in ``shown``.
+
+    Captain and flex rows for the same player are cleared together. A blank
+    cell uses the global Max exposure % again.
+    """
+    updated = pool.copy()
+    if (
+        updated.empty
+        or shown is None
+        or shown.empty
+        or "Name" not in shown.columns
+        or "MaxExposure" not in updated.columns
+    ):
+        return updated
+    positions = shown["Position"] if "Position" in shown.columns else [None] * len(shown)
+    keys = {
+        person_key(name, team, position)
+        for name, team, position in zip(shown["Name"], shown["TeamAbbrev"], positions)
+    }
+    mask = pd.Series(
+        [item in keys for item in _key_list(updated)],
+        index=updated.index,
+    )
+    updated.loc[mask, "MaxExposure"] = pd.NA
+    return updated
+
+
+def player_max_exposure_rates(pool: pd.DataFrame | None) -> dict[tuple[str, str], float]:
+    """Person key to an explicit Max Exp % fraction. Blank players are omitted."""
+    return _max_exposure_people(pool)
+
+
+def max_exposure_override_count(pool: pd.DataFrame | None) -> int:
+    """How many people have an explicit Max Exp %."""
+    return len(_max_exposure_people(pool))
+
+
+def lock_max_exposure_conflicts(pool: pd.DataFrame | None) -> list[str]:
+    """Locked players whose Max Exp % is below 100.
+
+    A lock stays in every lineup. The names are for the warning that says so.
+    """
+    if pool is None or pool.empty or "Lock" not in pool.columns or "MaxExposure" not in pool.columns:
+        return []
+    names: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    positions = pool["Position"] if "Position" in pool.columns else [None] * len(pool)
+    teams = pool["TeamAbbrev"] if "TeamAbbrev" in pool.columns else [""] * len(pool)
+    for name, team, position, lock, rate in zip(
+        pool["Name"], teams, positions, pool["Lock"], pool["MaxExposure"]
+    ):
+        if not _as_bool(lock, default=False):
+            continue
+        fraction = _stored_max_exposure(rate)
+        if fraction is None or fraction >= 1.0 - 1e-12:
+            continue
+        key = person_key(name, team, position)
+        if not key[0] or key in seen:
+            continue
+        seen.add(key)
+        label = str(name).strip() or key[0]
+        names.append(label)
+    return names
+
+
+def lock_max_exposure_note(pool: pd.DataFrame | None) -> str | None:
+    """One sentence when a lock and a Max Exp % below 100 are both set."""
+    names = lock_max_exposure_conflicts(pool)
+    if not names:
+        return None
+    listed = names[0] if len(names) == 1 else ", ".join(names)
+    verb = "is" if len(names) == 1 else "are"
+    return (
+        f"{listed} {verb} locked, so Max Exp % below 100 does not drop the lock. "
+        "Locked players stay in every generated lineup."
+    )
 
 
 def clear_projection_overrides(pool: pd.DataFrame, shown: pd.DataFrame) -> pd.DataFrame:
@@ -408,7 +495,7 @@ def _set_player_flag(
 
 
 def carry_choices(previous: pd.DataFrame | None, parsed: pd.DataFrame) -> pd.DataFrame:
-    """Keep include, captain, lock, ownership, captain share, and projection overrides for the same players."""
+    """Keep include, captain, lock, ownership, max exposure, captain share, and projection overrides for the same players."""
     if previous is None or previous.empty or parsed is None or parsed.empty:
         return parsed
     lookup: dict[tuple[str, str], pd.Series] = {}
@@ -449,6 +536,7 @@ def _editor_row(row: pd.Series, group: pd.DataFrame, *, showdown: bool) -> dict:
         "TeamAbbrev": row.get("TeamAbbrev"),
         "Salary": row.get("Salary"),
         "Ownership %": ownership,
+        "Max Exp %": _fraction_to_percent(row.get("MaxExposure")),
         "Projection": projection,
     }
     if showdown:
@@ -551,6 +639,45 @@ def _percent_to_fraction(value: object):
     if pd.isna(number):
         return pd.NA
     return float(number) / 100.0
+
+
+def _max_exposure_fraction(value: object):
+    """Editor percent to a 0–1 fraction. Blank stays empty. Values clamp to 0–100."""
+    fraction = _percent_to_fraction(value)
+    if pd.isna(fraction):
+        return pd.NA
+    return min(1.0, max(0.0, float(fraction)))
+
+
+def _stored_max_exposure(value: object):
+    """Stored fraction, or a percent above 1. Blank and invalid stay empty."""
+    if value is None or (isinstance(value, str) and not str(value).strip()):
+        return None
+    number = pd.to_numeric(value, errors="coerce")
+    if pd.isna(number):
+        return None
+    number = float(number)
+    if number > 1.0:
+        number = number / 100.0
+    if number < 0.0:
+        return None
+    return min(1.0, number)
+
+
+def _max_exposure_people(pool: pd.DataFrame | None) -> dict[tuple[str, str], float]:
+    found: dict[tuple[str, str], float] = {}
+    if pool is None or pool.empty or "MaxExposure" not in pool.columns:
+        return found
+    positions = pool["Position"] if "Position" in pool.columns else [None] * len(pool)
+    teams = pool["TeamAbbrev"] if "TeamAbbrev" in pool.columns else [""] * len(pool)
+    for name, team, position, rate in zip(pool["Name"], teams, positions, pool["MaxExposure"]):
+        fraction = _stored_max_exposure(rate)
+        if fraction is None:
+            continue
+        key = person_key(name, team, position)
+        if key[0]:
+            found[key] = fraction
+    return found
 
 
 def _position_tokens(value: object) -> set[str]:
