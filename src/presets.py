@@ -47,7 +47,7 @@ SHOWDOWN_PRESETS = (
 PRESET_LABELS = {
     ContestPreset.CLASSIC_CASH: "Cash (50/50s & Double-Ups)",
     ContestPreset.CLASSIC_SMALL_GPP: "Small-Field / Single-Entry GPP",
-    ContestPreset.CLASSIC_LARGE_GPP: "Large-Field Multi-Entry GPP (20–150 Max)",
+    ContestPreset.CLASSIC_LARGE_GPP: "Large-Field Multi-Entry GPP (1–150 Max)",
     ContestPreset.SHOWDOWN_GPP: "Showdown GPP",
     ContestPreset.SHOWDOWN_CASH: "Showdown Cash",
 }
@@ -228,7 +228,7 @@ PRESET_CONFIGS: Dict[ContestPreset, PresetConfig] = {
     ContestPreset.CLASSIC_LARGE_GPP: PresetConfig(
         format=ContestFormat.CLASSIC,
         label=PRESET_LABELS[ContestPreset.CLASSIC_LARGE_GPP],
-        lineup_count_range=(20, 150),
+        lineup_count_range=(1, 150),
         default_lineup_count=20,
         jitter_pct=(0.12, 0.18),
         position_jitter_sds=LARGE_FIELD_POSITION_SDS,

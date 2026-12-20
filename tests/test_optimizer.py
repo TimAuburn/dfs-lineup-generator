@@ -163,7 +163,7 @@ def test_classic_large_gpp_preset_clamps_lineups_and_sets_ownership_cap():
     df = parse_dk_csv(MOCK_CSV)
     # Ownership optional — cap should no-op without crashing.
     apply_preset(optimizer, ContestPreset.CLASSIC_LARGE_GPP, lineup_count=5, jitter_seed=1)
-    assert optimizer.lineup_count == 20  # clamped up to preset minimum
+    assert optimizer.lineup_count == 5
     assert optimizer.stack_pass_catchers == 2
     assert optimizer.enable_bring_back is True
     assert optimizer.bring_back_position == "SKILL"

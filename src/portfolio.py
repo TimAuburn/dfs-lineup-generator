@@ -19,11 +19,12 @@ This module is the portfolio layer around that solver:
   batches, or game-script buckets.
 * Player exposure and team-stack exposure allow ``floor(rate * requested)``
   appearances. A small epsilon keeps a whole number such as ``0.5 * 4`` from
-  being stored as ``1.999999999``. A positive rate that floors to 0 allows no
-  appearances: one lineup would already be more than the cap, and the shortfall
-  message names that cap. pydfs ``TotalExposureStrategy`` allows one more
-  appearance whenever ``rate * n`` is not an integer, and it ignores a rate of
-  0. This layer does not use that rounding. ``set_max_repeating_players``
+  being stored as ``1.999999999``. A positive rate that floors to 0 still
+  allows 1 appearance when at least one lineup was requested: 50% of 1 lineup,
+  40% of 2, and 30% of 3 would otherwise ban every player or every required
+  stack. A rate of 0 still allows none. pydfs ``TotalExposureStrategy`` allows
+  one more appearance whenever ``rate * n`` is not an integer, and it ignores a
+  rate of 0. This layer does not use that rounding. ``set_max_repeating_players``
   cannot express an overlap of zero (it rejects values below 1), so overlap of
   zero is enforced here.
 * Team-stack exposure, when the Classic solver has one, is the existing
@@ -97,9 +98,9 @@ def appearances_allowed(rate: Optional[float], total: int) -> int:
 
     ``floor(rate * total)`` after adding ``1e-9``, so ``0.5 * 4`` stays 2 and
     ``0.4 * 6`` stays 2. ``None`` means no cap. A non-positive rate allows
-    zero. A positive rate whose product is below 1 also allows zero: the
-    first lineup would already exceed the cap. ``total`` is the requested
-    portfolio size.
+    zero. A positive rate whose product is below 1 still allows 1 when
+    ``total`` is at least 1, so a 1-lineup or 2-lineup solve is not banned
+    before it starts. ``total`` is the requested portfolio size.
     """
     total = int(total)
     if total <= 0:
@@ -109,7 +110,7 @@ def appearances_allowed(rate: Optional[float], total: int) -> int:
     if float(rate) <= 0.0:
         return 0
     allowed = math.floor(float(rate) * total + 1e-9)
-    return max(0, min(total, allowed))
+    return max(1, min(total, allowed))
 
 
 def appearances_needed(rate: Optional[float], total: int) -> int:

@@ -378,7 +378,7 @@ def _showdown(locked_ids, *, exposure=25, kicker=0.10) -> NFLShowdownOptimizer:
 
 
 def test_showdown_kicker_lock_ignores_the_kicker_cap_and_the_player_cap():
-    """10% of 4 lineups allows zero kickers. A locked kicker is still in all four."""
+    """10% of 4 lineups allows one unlocked kicker. A locked kicker is still in all four."""
     optimizer = _showdown(["150"], exposure=75, kicker=0.10)
     lineups = optimizer.generate_lineups(4)
     assert len(lineups) == 4

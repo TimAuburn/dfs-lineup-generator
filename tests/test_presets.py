@@ -48,7 +48,9 @@ def test_format_preset_summary_classic_cash():
 def test_format_preset_summary_classic_large_gpp():
     cfg = get_preset_config(ContestPreset.CLASSIC_LARGE_GPP)
     rows = dict(format_preset_summary(cfg))
-    assert "20" in rows["Lineup count"]
+    assert cfg.lineup_count_range == (1, 150)
+    assert cfg.default_lineup_count == 20
+    assert rows["Lineup count"] == "20 (allowed 1–150)"
     assert "Position SDs" in rows["Projection jitter"]
     assert rows["Stacks"] == "QB + WR + 1 WR/TE + skill bring-back"
     assert rows["Flex"] == "WR or RB"
