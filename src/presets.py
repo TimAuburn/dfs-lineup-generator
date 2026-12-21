@@ -632,20 +632,30 @@ def format_preset_summary(config: PresetConfig) -> List[Tuple[str, str]]:
             rows.append(("DST", "Banned"))
         elif config.max_dst is not None:
             rows.append(("Max DST", str(config.max_dst)))
-        if (
-            config.max_below_salary_players is not None
-            and config.below_salary_threshold is not None
-        ):
+        if config.below_salary_threshold is not None:
+            cheap = (
+                f"At most {config.max_below_salary_players}"
+                if config.max_below_salary_players is not None
+                else "No limit"
+            )
             rows.append(
                 (
                     f"Players under ${config.below_salary_threshold:,}",
-                    f"At most {config.max_below_salary_players}",
+                    cheap,
                 )
             )
         if config.max_rbs_per_team is not None:
             rows.append(("Same-team RBs", f"At most {config.max_rbs_per_team}"))
         if config.require_starting_core:
             rows.append(("Starting core", "Both starting QBs and RBs"))
+        elif (
+            config.format is ContestFormat.SHOWDOWN
+            and (
+                config.below_salary_threshold is not None
+                or config.max_rbs_per_team is not None
+            )
+        ):
+            rows.append(("Starting core", "Off"))
         rows.append(
             (
                 "Max K+DST combined",
