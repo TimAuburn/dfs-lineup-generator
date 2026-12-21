@@ -1462,6 +1462,28 @@ def _collect_strategy_overrides(
             key=_preset_key(preset, "limit_kickers"),
             help="Checked lineups include at most one kicker, so both teams' kickers cannot be paired.",
         )
+        require_starting_core = bool(preset_cfg.require_starting_core)
+        limit_below_salary = preset_cfg.max_below_salary_players is not None
+        if preset is ContestPreset.SHOWDOWN_CASH:
+            require_starting_core = st.checkbox(
+                "Require both starting QBs and RBs",
+                value=bool(preset_cfg.require_starting_core),
+                key=_preset_key(preset, "require_starting_core"),
+                help=(
+                    "Checked lineups try to roster both starting quarterbacks "
+                    "and both starting running backs when they fit."
+                ),
+            )
+            cheap_threshold = int(preset_cfg.below_salary_threshold or 4_500)
+            limit_below_salary = st.checkbox(
+                f"At most 1 player under ${cheap_threshold:,}",
+                value=preset_cfg.max_below_salary_players is not None,
+                key=_preset_key(preset, "limit_below_salary"),
+                help=(
+                    "Checked lineups include at most one player priced under "
+                    f"${cheap_threshold:,}."
+                ),
+            )
         at_most_one_qb = False
         team_split = None
         team_split_team: str | None = None
@@ -1550,9 +1572,10 @@ def _collect_strategy_overrides(
             flex_min_salary=preset_cfg.flex_min_salary,
             max_dst=preset_cfg.max_dst,
             ban_dst=preset_cfg.ban_dst,
-            max_below_salary_players=preset_cfg.max_below_salary_players,
+            max_below_salary_players=1 if limit_below_salary else None,
             below_salary_threshold=preset_cfg.below_salary_threshold,
             max_rbs_per_team=preset_cfg.max_rbs_per_team,
+            require_starting_core=bool(require_starting_core),
             max_quarterbacks=1 if at_most_one_qb else None,
             team_split=team_split,
             team_split_team=team_split_team,
@@ -1583,6 +1606,12 @@ def _collect_strategy_overrides(
             changed.append("Kicker captain")
         if bool(limit_kickers) != (preset_cfg.max_kickers == 1):
             changed.append("Max kickers")
+        if preset is ContestPreset.SHOWDOWN_CASH:
+            if bool(require_starting_core) != bool(preset_cfg.require_starting_core):
+                changed.append("Starting core")
+            preset_cheap = preset_cfg.max_below_salary_players is not None
+            if bool(limit_below_salary) != preset_cheap:
+                changed.append("Players under $4,500")
         if at_most_one_qb:
             changed.append("Quarterbacks")
         if team_split is not None:
@@ -1795,6 +1824,7 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
             max_below_salary_players=overrides.get("max_below_salary_players"),
             below_salary_threshold=overrides.get("below_salary_threshold"),
             max_rbs_per_team=overrides.get("max_rbs_per_team"),
+            require_starting_core=bool(overrides.get("require_starting_core", False)),
             max_quarterbacks=overrides.get("max_quarterbacks"),
             team_split=overrides.get("team_split"),
             team_split_team=overrides.get("team_split_team"),
