@@ -19,6 +19,15 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.database import (  # noqa: E402
+    redact_secrets,
+    resolve_database_url,
+    save_monitored_contests,
+)
+
 DB_PATH = ROOT / "data" / "dfs_tracker.db"
 LOBBY_URL = "https://www.draftkings.com/lobby/getcontests?sport=NFL"
 USER_AGENT = (
@@ -114,7 +123,25 @@ def save_contests(
         conn.commit()
     finally:
         conn.close()
+    _mirror_monitored_to_postgres(rows)
     return len(rows)
+
+
+def _mirror_monitored_to_postgres(rows: Sequence[Mapping[str, Any]]) -> None:
+    """Copy the same lobby rows to Postgres when DATABASE_URL is set.
+
+    A Postgres failure is logged and does not undo the local SQLite save.
+    """
+    if not resolve_database_url():
+        return
+    try:
+        save_monitored_contests(rows)
+    except Exception as exc:  # noqa: BLE001 - local SQLite save already succeeded
+        print(
+            "Postgres write failed; local SQLite copy was kept. "
+            + redact_secrets(exc),
+            file=sys.stderr,
+        )
 
 
 def _is_major(contest: Mapping[str, Any]) -> bool:

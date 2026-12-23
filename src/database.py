@@ -1,4 +1,4 @@
-"""Local SQLite archive of DraftKings contest standings and player results."""
+"""Contest archive backed by local SQLite, or Neon Postgres when configured."""
 
 from __future__ import annotations
 
@@ -7,15 +7,20 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence, TypeVar
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import pandas as pd
 
+from .env_config import get_env_key
 from .names import person_key
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB_PATH = ROOT / "data" / "dfs_tracker.db"
+DATABASE_URL_ENV = "DATABASE_URL"
 _GAME_DATE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")
+_CONN_URL = re.compile(r"postgres(?:ql)?://\S+", re.IGNORECASE)
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 # Columns added after the first archive schema. Existing rows keep NULL here.
 _SLATE_ARCHIVE_COLUMNS = ("content_hash", "imported_at", "archive_note")
@@ -72,6 +77,113 @@ CREATE TABLE IF NOT EXISTS monitored_contests (
     draft_group_id TEXT
 );
 """
+
+_PG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS slates (
+    contest_id TEXT PRIMARY KEY,
+    slate_name TEXT,
+    sport TEXT,
+    slate_type TEXT,
+    contest_date TEXT,
+    total_entries INTEGER,
+    entry_fee DOUBLE PRECISION,
+    cash_cutline DOUBLE PRECISION,
+    first_place_score DOUBLE PRECISION,
+    content_hash TEXT,
+    imported_at TEXT,
+    archive_note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS player_performance (
+    id BIGSERIAL PRIMARY KEY,
+    contest_id TEXT REFERENCES slates(contest_id),
+    player_name TEXT,
+    position TEXT,
+    team TEXT,
+    salary INTEGER,
+    ownership_pct DOUBLE PRECISION,
+    actual_fpts DOUBLE PRECISION,
+    UNIQUE (contest_id, player_name, team, position)
+);
+
+CREATE TABLE IF NOT EXISTS contest_standings (
+    id BIGSERIAL PRIMARY KEY,
+    contest_id TEXT REFERENCES slates(contest_id),
+    entry_id TEXT,
+    entry_name TEXT,
+    rank INTEGER,
+    points DOUBLE PRECISION,
+    lineup TEXT,
+    UNIQUE (contest_id, entry_id)
+);
+
+CREATE TABLE IF NOT EXISTS monitored_contests (
+    contest_id TEXT PRIMARY KEY,
+    slate_name TEXT,
+    entry_fee DOUBLE PRECISION,
+    prize_pool DOUBLE PRECISION,
+    draft_group_id TEXT
+);
+"""
+
+_PG_HASH_INDEX_SQL = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_slates_content_hash
+ON slates(content_hash)
+WHERE content_hash IS NOT NULL AND content_hash != ''
+"""
+
+T = TypeVar("T")
+
+
+class DatabaseConnectionError(RuntimeError):
+    """Archive connection failed. The message never includes credentials."""
+
+
+def redact_secrets(text: object, *secrets: Optional[str]) -> str:
+    """Strip connection strings and secret values from logs or error text."""
+    cleaned = str(text)
+    for secret in secrets:
+        if not secret:
+            continue
+        cleaned = cleaned.replace(secret, "[redacted]")
+        try:
+            password = urlsplit(secret).password
+        except ValueError:
+            password = None
+        if password:
+            cleaned = cleaned.replace(password, "[redacted]")
+    return _CONN_URL.sub("[redacted DATABASE_URL]", cleaned)
+
+
+def normalize_database_url(url: str) -> str:
+    """Return a psycopg URL. ``postgres://`` becomes ``postgresql://``.
+
+    Remote hosts get ``sslmode=require`` when the query string does not already
+    set sslmode. Existing query parameters are kept.
+    """
+    text = str(url or "").strip()
+    if text.startswith("postgres://"):
+        text = "postgresql://" + text[len("postgres://") :]
+    parsed = urlsplit(text)
+    query_keys = {key.lower() for key, _value in parse_qsl(parsed.query, keep_blank_values=True)}
+    host = (parsed.hostname or "").lower()
+    if "sslmode" not in query_keys and host not in _LOCAL_HOSTS:
+        query = f"{parsed.query}&sslmode=require" if parsed.query else "sslmode=require"
+        text = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+    return text
+
+
+def resolve_database_url() -> Optional[str]:
+    """``DATABASE_URL`` from the environment, ``.env``, or Streamlit secrets."""
+    raw = get_env_key(DATABASE_URL_ENV)
+    if not raw:
+        return None
+    return normalize_database_url(raw)
+
+
+def using_postgres(db_path: Optional[str | Path] = None) -> bool:
+    """Postgres is used only when no local path is given and a URL is set."""
+    return db_path is None and resolve_database_url() is not None
 
 
 def _migrate_player_identity(conn: sqlite3.Connection) -> None:
@@ -182,8 +294,7 @@ def _migrate_slate_archive(conn: sqlite3.Connection) -> None:
         raise
 
 
-def connect(path: Optional[str | Path] = None) -> sqlite3.Connection:
-    """Open the archive database, creating the file and schema when needed."""
+def _connect_sqlite(path: Optional[str | Path] = None) -> sqlite3.Connection:
     db_path = Path(path) if path else DEFAULT_DB_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
@@ -194,6 +305,127 @@ def connect(path: Optional[str | Path] = None) -> sqlite3.Connection:
     _migrate_player_identity(conn)
     _migrate_slate_archive(conn)
     return conn
+
+
+class _PostgresArchive:
+    """psycopg connection that accepts SQLite-style ``?`` placeholders."""
+
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> Any:
+        adapted = sql.replace("%", "%%").replace("?", "%s")
+        if params is None:
+            return self._conn.execute(adapted)
+        return self._conn.execute(adapted, tuple(params))
+
+    def executemany(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> Any:
+        adapted = sql.replace("%", "%%").replace("?", "%s")
+        cursor = self._conn.cursor()
+        cursor.executemany(adapted, list(seq_of_params))
+        return cursor
+
+    def __enter__(self) -> "_PostgresArchive":
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> Optional[bool]:
+        return self._conn.__exit__(exc_type, exc, tb)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+
+def _ensure_postgres_schema(conn: Any) -> None:
+    for statement in _PG_SCHEMA.split(";"):
+        sql = statement.strip()
+        if sql:
+            conn.execute(sql)
+    conn.execute(_PG_HASH_INDEX_SQL)
+    conn.commit()
+
+
+def _connect_postgres(url: Optional[str] = None) -> _PostgresArchive:
+    database_url = url or resolve_database_url()
+    if not database_url:
+        raise DatabaseConnectionError("DATABASE_URL is not set.")
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError as exc:
+        raise DatabaseConnectionError("psycopg is required to use DATABASE_URL.") from exc
+    try:
+        raw = psycopg.connect(database_url, row_factory=dict_row)
+    except Exception as exc:
+        raise DatabaseConnectionError(
+            "Could not connect to Postgres: " + redact_secrets(exc, database_url)
+        ) from None
+    wrapped = _PostgresArchive(raw)
+    try:
+        _ensure_postgres_schema(wrapped)
+    except Exception as exc:
+        wrapped.close()
+        raise DatabaseConnectionError(
+            "Could not prepare the Postgres archive: " + redact_secrets(exc, database_url)
+        ) from None
+    return wrapped
+
+
+def connect(path: Optional[str | Path] = None) -> Any:
+    """Open the archive database, creating the file and schema when needed.
+
+    An explicit ``path`` always opens SQLite. With no path, Postgres is used
+    when ``DATABASE_URL`` is set; otherwise the default SQLite file is opened.
+    """
+    if path is not None or not using_postgres(None):
+        return _connect_sqlite(path)
+    return _connect_postgres()
+
+
+def _is_disconnect(exc: BaseException) -> bool:
+    try:
+        import psycopg
+    except ImportError:
+        psycopg = None  # type: ignore[assignment]
+    if psycopg is not None and isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+        return True
+    text = str(exc).lower()
+    return "connection" in text and any(
+        token in text for token in ("closed", "broken", "terminat", "not open")
+    )
+
+
+def _with_connection(db_path: Optional[str | Path], fn: Callable[[Any], T]) -> T:
+    """Run ``fn`` on a fresh connection. Retry once after a Postgres disconnect."""
+    attempts = 2 if using_postgres(db_path) else 1
+    last_error: Optional[BaseException] = None
+    for attempt in range(attempts):
+        conn = connect(db_path)
+        try:
+            return fn(conn)
+        except Exception as exc:
+            last_error = exc
+            if using_postgres(db_path) and attempt == 0 and _is_disconnect(exc):
+                continue
+            if isinstance(exc, DatabaseConnectionError):
+                raise
+            if using_postgres(db_path) and _is_disconnect(exc):
+                raise DatabaseConnectionError(
+                    redact_secrets(exc, resolve_database_url())
+                ) from None
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    raise DatabaseConnectionError(redact_secrets(last_error, resolve_database_url()))
 
 
 DUPLICATE_ARCHIVE_MESSAGE = (
@@ -250,15 +482,15 @@ def salary_contest_id(file_signature: str) -> str:
 
 def slate_exists(contest_id: str, db_path: Optional[str | Path] = None) -> bool:
     """True when this contest id is already in the archive."""
-    conn = connect(db_path)
-    try:
+
+    def _check(conn: Any) -> bool:
         row = conn.execute(
             "SELECT 1 FROM slates WHERE contest_id = ?",
             (str(contest_id).strip(),),
         ).fetchone()
         return row is not None
-    finally:
-        conn.close()
+
+    return _with_connection(db_path, _check)
 
 
 def save_salary_pool_if_new(
@@ -360,12 +592,47 @@ def save_contest(
     db_path: Optional[str | Path] = None,
 ) -> None:
     """Replace one contest's slate, players, and standings in a single transaction."""
-    conn = connect(db_path)
-    try:
+
+    def _save(conn: Any) -> None:
         with conn:
             _write_contest(conn, slate_meta, players, standings, replace=True)
-    finally:
-        conn.close()
+
+    _with_connection(db_path, _save)
+
+
+def save_monitored_contests(
+    rows: Sequence[Mapping[str, Any]],
+    db_path: Optional[str | Path] = None,
+) -> int:
+    """Insert or replace monitored lobby contests. Closed contests stay in place."""
+
+    def _save(conn: Any) -> int:
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO monitored_contests (
+                    contest_id, slate_name, entry_fee, prize_pool, draft_group_id
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(contest_id) DO UPDATE SET
+                    slate_name = excluded.slate_name,
+                    entry_fee = excluded.entry_fee,
+                    prize_pool = excluded.prize_pool,
+                    draft_group_id = excluded.draft_group_id
+                """,
+                [
+                    (
+                        row["contest_id"],
+                        row.get("slate_name"),
+                        row.get("entry_fee"),
+                        row.get("prize_pool"),
+                        row.get("draft_group_id"),
+                    )
+                    for row in rows
+                ],
+            )
+        return len(rows)
+
+    return _with_connection(db_path, _save)
 
 
 def import_standings(
@@ -389,8 +656,8 @@ def import_standings(
         raise ValueError("content_hash is required")
     source_id = str(source_contest_id or "").strip()
     stamp = _import_timestamp(imported_at)
-    conn = connect(db_path)
-    try:
+
+    def _import(conn: Any) -> ImportResult:
         with conn:
             return _import_standings_in_transaction(
                 conn,
@@ -401,12 +668,12 @@ def import_standings(
                 source_id,
                 stamp,
             )
-    finally:
-        conn.close()
+
+    return _with_connection(db_path, _import)
 
 
 def _import_standings_in_transaction(
-    conn: sqlite3.Connection,
+    conn: Any,
     slate_meta: Mapping[str, Any],
     players: Sequence[Mapping[str, Any]],
     standings: Sequence[Mapping[str, Any]],
@@ -459,7 +726,7 @@ def _import_standings_in_transaction(
     return ImportResult(status, message, key, note)
 
 
-def _contest_row(conn: sqlite3.Connection, contest_id: str) -> Optional[sqlite3.Row]:
+def _contest_row(conn: Any, contest_id: str) -> Optional[Any]:
     return conn.execute(
         "SELECT contest_id, content_hash FROM slates WHERE contest_id = ?",
         (contest_id,),
@@ -467,7 +734,7 @@ def _contest_row(conn: sqlite3.Connection, contest_id: str) -> Optional[sqlite3.
 
 
 def _write_contest(
-    conn: sqlite3.Connection,
+    conn: Any,
     slate_meta: Mapping[str, Any],
     players: Sequence[Mapping[str, Any]],
     standings: Sequence[Mapping[str, Any]],
@@ -526,13 +793,33 @@ def _write_contest(
             "DELETE FROM contest_standings WHERE contest_id = ?",
             (contest_id,),
         )
-    conn.executemany(
-        """
+    player_sql = """
         INSERT INTO player_performance (
             contest_id, player_name, position, team, salary,
             ownership_pct, actual_fpts
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
+    """
+    standing_sql = """
+        INSERT INTO contest_standings (
+            contest_id, entry_id, entry_name, rank, points, lineup
+        ) VALUES (?, ?, ?, ?, ?, ?)
+    """
+    if isinstance(conn, _PostgresArchive):
+        player_sql += """
+            ON CONFLICT (contest_id, player_name, team, position) DO UPDATE SET
+                salary = excluded.salary,
+                ownership_pct = excluded.ownership_pct,
+                actual_fpts = excluded.actual_fpts
+        """
+        standing_sql += """
+            ON CONFLICT (contest_id, entry_id) DO UPDATE SET
+                entry_name = excluded.entry_name,
+                rank = excluded.rank,
+                points = excluded.points,
+                lineup = excluded.lineup
+        """
+    conn.executemany(
+        player_sql,
         [
             (
                 contest_id,
@@ -547,11 +834,7 @@ def _write_contest(
         ],
     )
     conn.executemany(
-        """
-        INSERT INTO contest_standings (
-            contest_id, entry_id, entry_name, rank, points, lineup
-        ) VALUES (?, ?, ?, ?, ?, ?)
-        """,
+        standing_sql,
         [
             (
                 contest_id,
@@ -599,7 +882,18 @@ def search_player_performance(
     """
     name = (player_name or "").strip()
     contest = (contest_id or "").strip()
-    query = """
+    postgres = using_postgres(db_path)
+    name_match = (
+        "strpos(lower(p.player_name), lower(?)) > 0"
+        if postgres
+        else "instr(lower(p.player_name), lower(?)) > 0"
+    )
+    ownership = (
+        'ROUND((p.ownership_pct * 100.0)::numeric, 2) AS "Ownership %"'
+        if postgres
+        else 'ROUND(p.ownership_pct * 100.0, 2) AS "Ownership %"'
+    )
+    query = f"""
         SELECT
             s.contest_date AS "Slate Date",
             s.slate_name AS "Slate Name",
@@ -607,11 +901,11 @@ def search_player_performance(
             p.position AS "Pos",
             p.team AS "Team",
             p.salary AS "Salary",
-            ROUND(p.ownership_pct * 100.0, 2) AS "Ownership %",
+            {ownership},
             p.actual_fpts AS "Actual FPTS"
         FROM player_performance AS p
         JOIN slates AS s ON s.contest_id = p.contest_id
-        WHERE (? = '' OR instr(lower(p.player_name), lower(?)) > 0)
+        WHERE (? = '' OR {name_match})
           AND (? = '' OR p.contest_id = ?)
         ORDER BY s.contest_date DESC, p.ownership_pct DESC, p.player_name
     """
@@ -643,13 +937,175 @@ def get_chalk_and_cutline_summary(
     return _read_frame(query, (), db_path)
 
 
+def _rows_to_frame(cursor: Any) -> pd.DataFrame:
+    columns = [str(item[0]) for item in (cursor.description or ())]
+    rows = cursor.fetchall()
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    if isinstance(rows[0], Mapping):
+        return pd.DataFrame(list(rows), columns=columns)
+    return pd.DataFrame([tuple(row) for row in rows], columns=columns)
+
+
 def _read_frame(
     query: str,
     params: Sequence[Any],
     db_path: Optional[str | Path],
 ) -> pd.DataFrame:
-    conn = connect(db_path)
+    def _read(conn: Any) -> pd.DataFrame:
+        if isinstance(conn, sqlite3.Connection):
+            return pd.read_sql_query(query, conn, params=list(params))
+        cursor = conn.execute(query, params)
+        return _rows_to_frame(cursor)
+
+    return _with_connection(db_path, _read)
+
+
+ARCHIVE_TABLES = (
+    "slates",
+    "monitored_contests",
+    "player_performance",
+    "contest_standings",
+)
+
+
+def read_sqlite_table(db_path: str | Path, table: str) -> list[dict[str, Any]]:
+    """Return every row of one archive table from a SQLite file."""
+    if table not in ARCHIVE_TABLES:
+        raise ValueError(f"unknown archive table: {table}")
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     try:
-        return pd.read_sql_query(query, conn, params=list(params))
+        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        return [dict(row) for row in rows]
     finally:
         conn.close()
+
+
+def upsert_archive_rows(
+    table: str,
+    rows: Sequence[Mapping[str, Any]],
+    db_path: Optional[str | Path] = None,
+) -> int:
+    """Upsert raw archive rows. Used by the SQLite-to-Postgres migration."""
+    if table not in ARCHIVE_TABLES:
+        raise ValueError(f"unknown archive table: {table}")
+    if not rows:
+        return 0
+
+    def _upsert(conn: Any) -> int:
+        with conn:
+            if table == "slates":
+                conn.executemany(
+                    """
+                    INSERT INTO slates (
+                        contest_id, slate_name, sport, slate_type, contest_date,
+                        total_entries, entry_fee, cash_cutline, first_place_score,
+                        content_hash, imported_at, archive_note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(contest_id) DO UPDATE SET
+                        slate_name = excluded.slate_name,
+                        sport = excluded.sport,
+                        slate_type = excluded.slate_type,
+                        contest_date = excluded.contest_date,
+                        total_entries = excluded.total_entries,
+                        entry_fee = excluded.entry_fee,
+                        cash_cutline = excluded.cash_cutline,
+                        first_place_score = excluded.first_place_score,
+                        content_hash = excluded.content_hash,
+                        imported_at = excluded.imported_at,
+                        archive_note = excluded.archive_note
+                    """,
+                    [
+                        (
+                            row.get("contest_id"),
+                            row.get("slate_name"),
+                            row.get("sport"),
+                            row.get("slate_type"),
+                            row.get("contest_date"),
+                            row.get("total_entries"),
+                            row.get("entry_fee"),
+                            row.get("cash_cutline"),
+                            row.get("first_place_score"),
+                            row.get("content_hash"),
+                            row.get("imported_at"),
+                            row.get("archive_note"),
+                        )
+                        for row in rows
+                    ],
+                )
+            elif table == "monitored_contests":
+                conn.executemany(
+                    """
+                    INSERT INTO monitored_contests (
+                        contest_id, slate_name, entry_fee, prize_pool, draft_group_id
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(contest_id) DO UPDATE SET
+                        slate_name = excluded.slate_name,
+                        entry_fee = excluded.entry_fee,
+                        prize_pool = excluded.prize_pool,
+                        draft_group_id = excluded.draft_group_id
+                    """,
+                    [
+                        (
+                            row.get("contest_id"),
+                            row.get("slate_name"),
+                            row.get("entry_fee"),
+                            row.get("prize_pool"),
+                            row.get("draft_group_id"),
+                        )
+                        for row in rows
+                    ],
+                )
+            elif table == "player_performance":
+                conn.executemany(
+                    """
+                    INSERT INTO player_performance (
+                        contest_id, player_name, position, team, salary,
+                        ownership_pct, actual_fpts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(contest_id, player_name, team, position) DO UPDATE SET
+                        salary = excluded.salary,
+                        ownership_pct = excluded.ownership_pct,
+                        actual_fpts = excluded.actual_fpts
+                    """,
+                    [
+                        (
+                            row.get("contest_id"),
+                            row.get("player_name"),
+                            row.get("position"),
+                            row.get("team"),
+                            row.get("salary"),
+                            row.get("ownership_pct"),
+                            row.get("actual_fpts"),
+                        )
+                        for row in rows
+                    ],
+                )
+            else:
+                conn.executemany(
+                    """
+                    INSERT INTO contest_standings (
+                        contest_id, entry_id, entry_name, rank, points, lineup
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(contest_id, entry_id) DO UPDATE SET
+                        entry_name = excluded.entry_name,
+                        rank = excluded.rank,
+                        points = excluded.points,
+                        lineup = excluded.lineup
+                    """,
+                    [
+                        (
+                            row.get("contest_id"),
+                            row.get("entry_id"),
+                            row.get("entry_name"),
+                            row.get("rank"),
+                            row.get("points"),
+                            row.get("lineup"),
+                        )
+                        for row in rows
+                    ],
+                )
+        return len(rows)
+
+    return _with_connection(db_path, _upsert)
