@@ -33,6 +33,11 @@ from src.database import (
     save_salary_pool_if_new,
     search_player_performance,
 )
+from src.salary_history import (
+    live_snapshot_fingerprint,
+    persist_salary_snapshots_local_first,
+    snapshot_rows_from_pool,
+)
 from src.data_loader import (
     apply_low_total_kicker_cap,
     kicker_captain_exposure_cap,
@@ -228,6 +233,8 @@ def _init_state() -> None:
         "salary_detection": None,
         "capacity_cache": {},
         "capacity_notice": None,
+        "salary_snapshot_fingerprint": None,
+        "salary_snapshot_error": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -1835,6 +1842,36 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
     optimizer.max_cumulative_ownership = overrides.get("max_cumulative_ownership")
 
 
+def _save_live_salary_snapshot(
+    pool: pd.DataFrame | None,
+    slate_type: str,
+    vegas_lines: object,
+) -> None:
+    """Upsert the loaded slate with pre-lock projections and Vegas lines.
+
+    Missing projections or Vegas stay null. A database error is stored for
+    the page and does not stop lineup building. Unchanged reruns skip the write.
+    """
+    if pool is None or pool.empty:
+        return
+    try:
+        rows = snapshot_rows_from_pool(
+            pool,
+            slate_type=slate_type,
+            source_name=str(st.session_state.get("pool_source_name") or "DK salaries"),
+            vegas_lines=vegas_lines if isinstance(vegas_lines, dict) else {},
+            include_features=True,
+        )
+        fingerprint = live_snapshot_fingerprint(rows)
+        if not fingerprint or st.session_state.get("salary_snapshot_fingerprint") == fingerprint:
+            return
+        _saved, postgres_error = persist_salary_snapshots_local_first(rows)
+        st.session_state.salary_snapshot_fingerprint = fingerprint
+        st.session_state.salary_snapshot_error = postgres_error
+    except Exception as exc:  # noqa: BLE001 - the player pool still loads
+        st.session_state.salary_snapshot_error = redact_secrets(exc)
+
+
 def _archive_salaries(pool: pd.DataFrame | None, slate_type: str) -> str:
     """Save this salary file once. A second generate of the same file does not write again."""
     signature = str(st.session_state.get("pool_signature") or "").strip()
@@ -2446,6 +2483,16 @@ with st.sidebar:
 if vegas_editor_needs_rerun:
     st.rerun()
 vegas_lines = reconciled["lines"]
+_save_live_salary_snapshot(
+    st.session_state.player_pool,
+    "Showdown" if contest_format is ContestFormat.SHOWDOWN else "Classic",
+    vegas_lines,
+)
+if st.session_state.get("salary_snapshot_error"):
+    st.caption(
+        "Salary snapshot was not fully saved: "
+        + str(st.session_state.salary_snapshot_error)
+    )
 slate_teams: set[str] = set()
 if st.session_state.player_pool is not None and "TeamAbbrev" in st.session_state.player_pool.columns:
     slate_teams = set(

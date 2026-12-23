@@ -153,7 +153,9 @@ def test_mock_postgres_creates_schema_and_uses_percent_placeholders(monkeypatch)
         assert "create table if not exists player_performance" in sql.lower()
         assert "create table if not exists contest_standings" in sql.lower()
         assert "create table if not exists monitored_contests" in sql.lower()
+        assert "create table if not exists salary_snapshots" in sql.lower()
         assert "idx_slates_content_hash" in sql.lower()
+        assert "idx_salary_snapshots_date_type" in sql.lower()
         assert "bigserial" in sql.lower()
         conn.execute("SELECT 1 FROM slates WHERE contest_id = ?", ("pg-1",))
         executed = fake.statements[-1][0]
@@ -279,6 +281,7 @@ def postgres_url(monkeypatch):
         conn.execute("DROP TABLE IF EXISTS contest_standings")
         conn.execute("DROP TABLE IF EXISTS player_performance")
         conn.execute("DROP TABLE IF EXISTS monitored_contests")
+        conn.execute("DROP TABLE IF EXISTS salary_snapshots")
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
     yield _LIVE_URL
@@ -286,6 +289,7 @@ def postgres_url(monkeypatch):
         conn.execute("DROP TABLE IF EXISTS contest_standings")
         conn.execute("DROP TABLE IF EXISTS player_performance")
         conn.execute("DROP TABLE IF EXISTS monitored_contests")
+        conn.execute("DROP TABLE IF EXISTS salary_snapshots")
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
 
@@ -313,7 +317,13 @@ def test_live_postgres_schema_upserts_and_public_queries(postgres_url):
         ).fetchone()
     finally:
         conn.close()
-    assert {"slates", "player_performance", "contest_standings", "monitored_contests"} <= tables
+    assert {
+        "slates",
+        "player_performance",
+        "contest_standings",
+        "monitored_contests",
+        "salary_snapshots",
+    } <= tables
     assert index is not None
     assert "content_hash is not null" in index["indexdef"].lower()
 

@@ -55,6 +55,7 @@ _NAME_DROP = re.compile(
 )
 _MAJOR_FORMATS = {"Classic", "Showdown Captain Mode"}
 _DOUBLE_UP_FEES = {5.0, 50.0}
+_CLASSIC_CASH_NAME = re.compile(r"double up|50/50|50-50", re.IGNORECASE)
 
 
 def fetch_lobby() -> dict[str, Any]:
@@ -71,7 +72,7 @@ def fetch_lobby() -> dict[str, Any]:
 
 
 def select_contests(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Major tournaments, plus the $5 and $50 double-up for each showdown game."""
+    """Major tournaments, Showdown $5/$50 double-ups, and Classic cash contests."""
     contests = payload.get("Contests") or []
     if not isinstance(contests, list):
         return []
@@ -88,6 +89,8 @@ def select_contests(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         if row is not None:
             chosen[row["contest_id"]] = row
     for row in _double_up_rows(contests, groups):
+        chosen[row["contest_id"]] = row
+    for row in _classic_cash_rows(contests, groups):
         chosen[row["contest_id"]] = row
     return list(chosen.values())
 
@@ -179,6 +182,34 @@ def _double_up_rows(
         if row is None:
             continue
         buckets.setdefault((start, suffix, fee), []).append(row)
+    return [_preferred(rows) for rows in buckets.values()]
+
+
+def _classic_cash_rows(
+    contests: Sequence[Any],
+    groups: Mapping[Any, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """One Classic Double Up or 50/50 per draft group and entry fee."""
+    buckets: dict[tuple[str, str, float], list[dict[str, Any]]] = {}
+    for contest in contests:
+        if not isinstance(contest, dict):
+            continue
+        if contest.get("gameType") != "Classic":
+            continue
+        name = str(contest.get("n") or "")
+        if not _CLASSIC_CASH_NAME.search(name) or _excluded(name):
+            continue
+        fee = _number(contest.get("a"))
+        if fee is None:
+            continue
+        group = groups.get(contest.get("dg")) or {}
+        start = str(group.get("StartDate") or "")[:10]
+        draft_group = contest.get("dg")
+        group_key = "" if draft_group in (None, "") else str(draft_group)
+        row = _row(contest)
+        if row is None:
+            continue
+        buckets.setdefault((start, group_key, fee), []).append(row)
     return [_preferred(rows) for rows in buckets.values()]
 
 
