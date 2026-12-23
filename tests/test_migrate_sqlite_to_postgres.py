@@ -134,6 +134,7 @@ def test_default_migration_skips_contest_standings(tmp_path, monkeypatch, capsys
         ("ownership_predictions", 0),
     ]
     out = capsys.readouterr().out
+    assert "Migrating table 1/" in out
     assert "slates: read 1, upserted 1" in out
     assert "monitored_contests: read 1, upserted 1" in out
     assert "player_performance: read 1, upserted 1" in out

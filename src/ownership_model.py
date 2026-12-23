@@ -12,7 +12,7 @@ import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -30,8 +30,13 @@ from .slate_week import dk_team
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_PATH = ROOT / "data" / "ownership_model.json"
-MODEL_VERSION = "1.0.0"
+MODEL_VERSION = "1.1.0"
 SCHEMA_VERSION = 1
+SCORE_FIT_METHOD = "softmax_kl_ridge"
+SCORE_FIT_RIDGE = 1.0
+SCORE_FIT_STEPS = 360
+SCORE_FIT_LR = 0.18
+ProgressCb = Optional[Callable[[str], None]]
 
 CONTEST_TYPES = ("cash", "mid_gpp", "large_gpp")
 CLASSIC_POSITIONS = ("QB", "RB", "WR", "TE", "DST")
@@ -211,6 +216,15 @@ def default_model() -> dict[str, Any]:
             "showdown_flex": {"weights": flex_weights, "bias": 0.0},
         },
         "contest_types": contest,
+        "score_fit": {
+            "method": SCORE_FIT_METHOD,
+            "space": "log_odds",
+            "ridge": SCORE_FIT_RIDGE,
+            "note": (
+                "Score weights are fit by within-slot softmax cross-entropy "
+                "with L2 shrinkage toward the default log-odds prior."
+            ),
+        },
         "uncertainty": uncertainty,
         "cv_metrics": {
             "held_out_mae": None,
@@ -408,8 +422,8 @@ def prepare_feature_frame(players: pd.DataFrame, *, slate_type: str = "Classic")
     n_games = _n_games(frame)
     salary = frame["salary"].astype(float)
     fppg = frame["avg_fppg"].fillna(0.0).astype(float)
-    proj = frame["proj_fpts"]
-    blended_points = proj.where(proj.notna(), fppg).astype(float)
+    proj, has_proj = _projection_presence(frame, players)
+    blended_points = proj.where(has_proj, fppg).astype(float)
     value = blended_points / (salary / 1000.0).replace(0.0, np.nan)
     value = value.fillna(0.0)
     frame["salary_pctile"] = salary.rank(method="average", pct=True).fillna(0.5)
@@ -432,13 +446,12 @@ def prepare_feature_frame(players: pd.DataFrame, *, slate_type: str = "Classic")
     frame["is_te"] = (frame["position"] == "TE").astype(float)
     frame["is_dst"] = (frame["position"] == "DST").astype(float)
     frame["is_cpt"] = (frame["position"] == "CPT").astype(float)
-    frame["has_proj"] = frame["proj_fpts"].notna().astype(float)
-    frame["proj_fpts"] = frame["proj_fpts"].fillna(0.0)
-    frame["has_vegas"] = (
-        frame["vegas_team_implied"].notna() | frame["vegas_game_total"].notna()
-    ).astype(float)
-    frame["vegas_team_implied"] = frame["vegas_team_implied"].fillna(0.0)
-    frame["vegas_game_total"] = frame["vegas_game_total"].fillna(0.0)
+    frame["has_proj"] = has_proj.astype(float)
+    frame["proj_fpts"] = proj.where(has_proj, 0.0).fillna(0.0)
+    vegas_team, vegas_total, has_vegas = _vegas_presence(frame, players)
+    frame["has_vegas"] = has_vegas.astype(float)
+    frame["vegas_team_implied"] = vegas_team.where(has_vegas, 0.0).fillna(0.0)
+    frame["vegas_game_total"] = vegas_total.where(has_vegas, 0.0).fillna(0.0)
     frame["slate_type"] = kind
     return frame.reset_index(drop=True)
 
@@ -737,21 +750,33 @@ def train_model(
     dataset: pd.DataFrame,
     *,
     base_model: Optional[Mapping[str, Any]] = None,
+    progress_cb: ProgressCb = None,
 ) -> dict[str, Any]:
-    """Fit contest-type scales and linear score weights on a training dataset."""
+    """Fit contest-type scales and log-odds score weights on a training dataset."""
     artifact = dict(base_model) if base_model is not None else default_model()
     artifact["trained_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     artifact["source"] = "archive"
     sample_sizes = _sample_sizes(dataset)
     artifact["sample_sizes"] = sample_sizes
+    artifact["score_fit"] = {
+        "method": SCORE_FIT_METHOD,
+        "space": "log_odds",
+        "ridge": SCORE_FIT_RIDGE,
+        "note": (
+            "Score weights are fit by within-slot softmax cross-entropy "
+            "with L2 shrinkage toward the default log-odds prior."
+        ),
+    }
     if dataset is None or dataset.empty:
         artifact["source"] = "default"
         return artifact
+    _emit(progress_cb, "Fitting Classic score weights...")
     artifact["models"]["classic"] = _fit_score_model(
         dataset.loc[dataset["slate_type"] == "Classic"],
         artifact["models"]["classic"],
     )
     showdown = dataset.loc[dataset["slate_type"] == "Showdown"]
+    _emit(progress_cb, "Fitting Showdown CPT/FLEX score weights...")
     artifact["models"]["showdown_cpt"] = _fit_score_model(
         showdown.loc[showdown["position"] == "CPT"],
         artifact["models"]["showdown_cpt"],
@@ -760,15 +785,28 @@ def train_model(
         showdown.loc[showdown["position"] == "FLEX"],
         artifact["models"]["showdown_flex"],
     )
+    _emit(progress_cb, "Calibrating contest-type temperatures...")
     artifact["contest_types"] = _fit_contest_scales(dataset, artifact)
     artifact["regularization"] = _classic_cash_regularization(sample_sizes, artifact)
+    artifact["contest_types"] = _enforce_temperature_order(artifact["contest_types"])
     return artifact
+
+
+def fit_ownership_model(
+    dataset: pd.DataFrame,
+    *,
+    base_model: Optional[Mapping[str, Any]] = None,
+    progress_cb: ProgressCb = None,
+) -> dict[str, Any]:
+    """Alias for ``train_model`` used by training scripts and tests."""
+    return train_model(dataset, base_model=base_model, progress_cb=progress_cb)
 
 
 def leave_one_slate_date_out_cv(
     dataset: pd.DataFrame,
     *,
     base_model: Optional[Mapping[str, Any]] = None,
+    progress_cb: ProgressCb = None,
 ) -> dict[str, Any]:
     """Leave-one-slate-date-out CV with MAE, Spearman, and a value-rank baseline."""
     empty = {
@@ -787,11 +825,13 @@ def leave_one_slate_date_out_cv(
     if len(dates) < 2:
         return empty
     held_rows: list[pd.DataFrame] = []
-    for holdout in dates:
+    fold_total = len(dates)
+    for fold_idx, holdout in enumerate(dates, start=1):
         train = dataset.loc[dataset["slate_date"].astype(str) != holdout]
         test = dataset.loc[dataset["slate_date"].astype(str) == holdout]
         if train.empty or test.empty:
             continue
+        _emit(progress_cb, f"LOSO-CV fold {fold_idx}/{fold_total} ({holdout})...")
         fitted = train_model(train, base_model=base_model)
         fold = _predict_dataset(test, fitted)
         fold["baseline_own_pct"] = _value_rank_baseline(test)
@@ -810,6 +850,18 @@ def leave_one_slate_date_out_cv(
         "predictions": held,
     }
     return metrics
+
+
+def run_loso_cv(
+    dataset: pd.DataFrame,
+    *,
+    base_model: Optional[Mapping[str, Any]] = None,
+    progress_cb: ProgressCb = None,
+) -> dict[str, Any]:
+    """Alias for ``leave_one_slate_date_out_cv``."""
+    return leave_one_slate_date_out_cv(
+        dataset, base_model=base_model, progress_cb=progress_cb
+    )
 
 
 def fit_uncertainty(residuals: pd.DataFrame) -> dict[str, Any]:
@@ -855,12 +907,25 @@ def train_from_database(
     db_path: Optional[str | Path] = None,
     *,
     model_path: Optional[str | Path] = None,
+    progress_cb: ProgressCb = None,
 ) -> dict[str, Any]:
     """Load the archive, run LOSO-CV, fit the final model, and write the artifact."""
+    _emit(progress_cb, "Loading archive...")
     snapshots, slates, players = load_training_frames(db_path)
     dataset = build_training_dataset(snapshots, slates, players)
-    cv = leave_one_slate_date_out_cv(dataset)
-    fitted = train_model(dataset)
+    n_rows = 0 if dataset is None else int(len(dataset))
+    classic_slates = 0
+    showdown_slates = 0
+    if dataset is not None and not dataset.empty:
+        classic_slates = int(dataset.loc[dataset["slate_type"] == "Classic", "slate_key"].nunique())
+        showdown_slates = int(dataset.loc[dataset["slate_type"] == "Showdown", "slate_key"].nunique())
+    _emit(
+        progress_cb,
+        f"Built {n_rows} rows ({classic_slates} Classic, {showdown_slates} Showdown slates)...",
+    )
+    cv = leave_one_slate_date_out_cv(dataset, progress_cb=progress_cb)
+    _emit(progress_cb, "Fitting final model...")
+    fitted = train_model(dataset, progress_cb=progress_cb)
     residuals = cv.get("residuals")
     if isinstance(residuals, pd.DataFrame) and not residuals.empty:
         fitted["uncertainty"] = fit_uncertainty(residuals)
@@ -885,6 +950,8 @@ def train_from_database(
         else int(dataset["slate_date"].nunique()),
     }
     save_model(fitted, model_path)
+    saved_to = Path(model_path) if model_path else DEFAULT_MODEL_PATH
+    _emit(progress_cb, f"Saved model to {saved_to}...")
     fitted["_cv"] = cv
     fitted["_dataset_rows"] = 0 if dataset is None else int(len(dataset))
     return fitted
@@ -931,7 +998,9 @@ def held_or_none(value: object) -> Optional[float]:
 
 
 def _predict_classic(frame: pd.DataFrame, contest: str, artifact: Mapping[str, Any]) -> pd.DataFrame:
-    scores = _score_players(frame, artifact["models"]["classic"], contest, artifact)
+    scores = _score_players(
+        frame, artifact["models"]["classic"], contest, artifact, slate_type="Classic"
+    )
     owned = allocate_classic_ownership(frame, scores)
     out = frame.copy()
     out["predicted_own_pct"] = owned
@@ -944,10 +1013,22 @@ def _predict_showdown(frame: pd.DataFrame, contest: str, artifact: Mapping[str, 
     cpt_mask = out["position"].eq("CPT").to_numpy()
     flex_mask = out["position"].eq("FLEX").to_numpy()
     if bool(cpt_mask.any()):
-        scores = _score_players(out.loc[cpt_mask], artifact["models"]["showdown_cpt"], contest, artifact)
+        scores = _score_players(
+            out.loc[cpt_mask],
+            artifact["models"]["showdown_cpt"],
+            contest,
+            artifact,
+            slate_type="Showdown",
+        )
         owned[cpt_mask] = capped_allocate(scores, SHOWDOWN_CPT_TOTAL, PLAYER_CAP)
     if bool(flex_mask.any()):
-        scores = _score_players(out.loc[flex_mask], artifact["models"]["showdown_flex"], contest, artifact)
+        scores = _score_players(
+            out.loc[flex_mask],
+            artifact["models"]["showdown_flex"],
+            contest,
+            artifact,
+            slate_type="Showdown",
+        )
         owned[flex_mask] = capped_allocate(scores, SHOWDOWN_FLEX_TOTAL, PLAYER_CAP)
     out["predicted_own_pct"] = owned
     return out
@@ -977,10 +1058,11 @@ def _score_players(
     spec: Mapping[str, Any],
     contest: str,
     artifact: Mapping[str, Any],
+    slate_type: Optional[str] = None,
 ) -> np.ndarray:
     weights = spec.get("weights") or {}
     bias = float(spec.get("bias") or 0.0)
-    scales = (artifact.get("contest_types") or {}).get(contest) or {}
+    scales = _contest_scales(artifact, contest, slate_type)
     temperature = max(float(scales.get("temperature") or 1.0), 0.15)
     value_sensitivity = float(scales.get("value_sensitivity") or 1.0)
     salary_sensitivity = float(scales.get("salary_sensitivity") or 1.0)
@@ -1085,65 +1167,226 @@ def _capped_allocate_variable(
 
 
 def _fit_score_model(dataset: pd.DataFrame, spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Fit log-odds score weights with within-slot softmax cross-entropy.
+
+    Inference allocates ownership with a softmax over these scores, so the
+    training target has to live on the same log-odds scale. Fitting ridge
+    regression to raw 0..100 ownership made scores O(5..40); softmax then
+    turned small linear gaps into huge concentration ratios.
+    """
     weights = dict(spec.get("weights") or {})
     bias = float(spec.get("bias") or 0.0)
+    prior = np.array([float(weights.get(name) or 0.0) for name in FEATURE_NAMES], dtype=float)
     if dataset is None or dataset.empty or "actual_own_pct" not in dataset.columns:
         return {"weights": weights, "bias": bias}
-    frame = dataset.dropna(subset=["actual_own_pct"]).copy()
+    frame = dataset.dropna(subset=["actual_own_pct"]).copy().reset_index(drop=True)
     if len(frame) < 8:
         return {"weights": weights, "bias": bias}
+    groups = _ownership_slot_groups(frame)
+    if not groups:
+        return {"weights": weights, "bias": bias}
     x = _scaled_feature_matrix(frame)
-    y = pd.to_numeric(frame["actual_own_pct"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-    # Ridge-regularized linear fit toward the default weights.
-    xtx = x.T @ x
-    ridge = 8.0 * np.eye(xtx.shape[0])
-    prior = np.array([float(weights.get(name) or 0.0) for name in FEATURE_NAMES], dtype=float)
-    try:
-        fitted = np.linalg.solve(xtx + ridge, x.T @ y + ridge @ prior)
-    except np.linalg.LinAlgError:
-        fitted = prior
+    fitted = _fit_softmax_kl_weights(x, groups, prior)
     new_weights = {name: float(fitted[i]) for i, name in enumerate(FEATURE_NAMES)}
     return {"weights": new_weights, "bias": bias}
 
 
-def _fit_contest_scales(dataset: pd.DataFrame, artifact: Mapping[str, Any]) -> dict[str, Any]:
-    scales = {key: dict(value) for key, value in (artifact.get("contest_types") or {}).items()}
+def _ownership_slot_groups(frame: pd.DataFrame) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Actual ownership shares inside each slate / contest / slot group."""
+    actual = pd.to_numeric(frame["actual_own_pct"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    contest_col = "contest_id" if "contest_id" in frame.columns else "contest_type"
+    keys = [name for name in ("slate_key", contest_col, "position") if name in frame.columns]
+    groups: list[tuple[np.ndarray, np.ndarray]] = []
+    if not keys:
+        mass = actual
+        total = float(mass.sum())
+        if len(frame) >= 2 and total > 1e-9:
+            groups.append((np.arange(len(frame)), mass / total))
+        return groups
+    for _, group in frame.groupby(keys, sort=False):
+        idx = group.index.to_numpy()
+        mass = np.clip(actual[idx], 0.0, None)
+        total = float(mass.sum())
+        if idx.size < 2 or total <= 1e-9:
+            continue
+        groups.append((idx, mass / total))
+    return groups
+
+
+def _softmax(scores: np.ndarray) -> np.ndarray:
+    shifted = np.asarray(scores, dtype=float) - float(np.max(scores))
+    weights = np.exp(np.clip(shifted, -60.0, 60.0))
+    mass = float(weights.sum())
+    if mass <= 0:
+        return np.full(weights.shape, 1.0 / max(int(weights.size), 1))
+    return weights / mass
+
+
+def _fit_softmax_kl_weights(
+    features: np.ndarray,
+    groups: Sequence[tuple[np.ndarray, np.ndarray]],
+    prior: np.ndarray,
+) -> np.ndarray:
+    """Minimize mean within-slot cross-entropy plus L2 shrinkage to the prior."""
+    weights = np.asarray(prior, dtype=float).copy()
+    moment = np.zeros_like(weights)
+    velocity = np.zeros_like(weights)
+    n_groups = max(len(groups), 1)
+    beta1 = 0.9
+    beta2 = 0.999
+    for step in range(1, SCORE_FIT_STEPS + 1):
+        grad = SCORE_FIT_RIDGE * (weights - prior)
+        for idx, target in groups:
+            predicted = _softmax(features[idx] @ weights)
+            grad = grad + (features[idx].T @ (predicted - target)) / n_groups
+        moment = beta1 * moment + (1.0 - beta1) * grad
+        velocity = beta2 * velocity + (1.0 - beta2) * (grad * grad)
+        moment_hat = moment / (1.0 - beta1 ** step)
+        velocity_hat = velocity / (1.0 - beta2 ** step)
+        weights = weights - SCORE_FIT_LR * moment_hat / (np.sqrt(velocity_hat) + 1e-8)
+    return weights
+
+
+def _contest_scales(
+    artifact: Mapping[str, Any],
+    contest: str,
+    slate_type: Optional[str] = None,
+) -> dict[str, Any]:
     defaults = default_model()["contest_types"]
-    for contest in CONTEST_TYPES:
-        scales.setdefault(contest, dict(defaults[contest]))
-    if dataset is None or dataset.empty:
-        return scales
-    observed = {}
-    for contest in CONTEST_TYPES:
-        subset = dataset.loc[dataset["contest_type"] == contest]
-        if subset.empty:
-            continue
-        stats = []
-        for _, group in subset.groupby(["slate_key", "contest_id"], sort=False):
-            stats.append(concentration_stats(group["actual_own_pct"].tolist()))
-        if not stats:
-            continue
-        observed[contest] = {
-            "entropy": float(np.mean([item["entropy"] for item in stats])),
-            "top_share": float(np.mean([item["top_share"] for item in stats])),
-            "n": int(len(subset)),
-        }
-    # Keep cash tighter than large-field GPP even when sample sizes are small.
-    if "cash" in observed and "large_gpp" in observed:
-        if observed["cash"]["entropy"] > observed["large_gpp"]["entropy"]:
-            scales["cash"]["temperature"] = min(float(scales["cash"]["temperature"]), 0.70)
-            scales["large_gpp"]["temperature"] = max(float(scales["large_gpp"]["temperature"]), 1.35)
-        else:
-            cash_temp = 0.55 + 0.25 * (observed["cash"]["entropy"] / max(observed["large_gpp"]["entropy"], 1e-6))
-            scales["cash"]["temperature"] = float(np.clip(cash_temp, 0.45, 0.85))
-            scales["large_gpp"]["temperature"] = float(
-                np.clip(1.25 + 0.4 * observed["large_gpp"]["entropy"] / max(observed["cash"]["entropy"], 1e-6), 1.20, 1.80)
-            )
-    elif "cash" in observed:
-        scales["cash"]["temperature"] = min(float(scales["cash"]["temperature"]), 0.70)
-    elif "large_gpp" in observed:
-        scales["large_gpp"]["temperature"] = max(float(scales["large_gpp"]["temperature"]), 1.35)
+    scales = dict(defaults.get(contest) or defaults["mid_gpp"])
+    stored = artifact.get("contest_types") or {}
+    top = stored.get(contest)
+    if isinstance(top, Mapping) and "temperature" in top:
+        scales.update(dict(top))
+    if slate_type:
+        nested_key = "showdown" if _slate_type_label(slate_type) == "Showdown" else "classic"
+        nested = stored.get(nested_key)
+        if isinstance(nested, Mapping) and isinstance(nested.get(contest), Mapping):
+            scales.update(dict(nested[contest]))
     return scales
+
+
+def _temperature_grid(contest: str) -> tuple[float, ...]:
+    if contest == "cash":
+        return (0.42, 0.50, 0.58, 0.62, 0.70, 0.78, 0.86)
+    if contest == "large_gpp":
+        return (1.20, 1.32, 1.42, 1.48, 1.60, 1.72, 1.85)
+    return (0.80, 0.90, 1.00, 1.10, 1.20, 1.30)
+
+
+def _ordered_temperatures(cash: float, mid: float, large: float) -> tuple[float, float, float]:
+    cash_t = float(np.clip(cash, 0.40, 0.90))
+    large_t = float(np.clip(large, 1.20, 1.95))
+    mid_t = float(np.clip(mid, 0.70, 1.40))
+    if mid_t <= cash_t:
+        mid_t = min(1.40, cash_t + 0.08)
+    if large_t <= mid_t:
+        large_t = min(1.95, mid_t + 0.08)
+    if mid_t <= cash_t:
+        cash_t = max(0.40, mid_t - 0.08)
+    return cash_t, mid_t, large_t
+
+
+def _enforce_temperature_order(scales: Mapping[str, Any]) -> dict[str, Any]:
+    updated = {key: (dict(value) if isinstance(value, Mapping) else value) for key, value in scales.items()}
+    blocks = [updated]
+    for nested_key in ("classic", "showdown"):
+        nested = updated.get(nested_key)
+        if isinstance(nested, dict):
+            blocks.append(nested)
+    for block in blocks:
+        if not all(contest in block and isinstance(block[contest], Mapping) for contest in CONTEST_TYPES):
+            continue
+        cash_t, mid_t, large_t = _ordered_temperatures(
+            float(block["cash"].get("temperature") or 0.62),
+            float(block["mid_gpp"].get("temperature") or 1.0),
+            float(block["large_gpp"].get("temperature") or 1.48),
+        )
+        block["cash"] = dict(block["cash"])
+        block["mid_gpp"] = dict(block["mid_gpp"])
+        block["large_gpp"] = dict(block["large_gpp"])
+        block["cash"]["temperature"] = cash_t
+        block["mid_gpp"]["temperature"] = mid_t
+        block["large_gpp"]["temperature"] = large_t
+    return updated
+
+
+def _slate_contest_mae(
+    dataset: pd.DataFrame,
+    artifact: Mapping[str, Any],
+) -> Optional[float]:
+    if dataset is None or dataset.empty:
+        return None
+    held = _predict_dataset(dataset, artifact)
+    return _mae(held["predicted_own_pct"], held["actual_own_pct"])
+
+
+def _fit_contest_scales(dataset: pd.DataFrame, artifact: Mapping[str, Any]) -> dict[str, Any]:
+    defaults = default_model()["contest_types"]
+    scales = {key: dict(value) for key, value in defaults.items()}
+    stored = artifact.get("contest_types") or {}
+    for contest in CONTEST_TYPES:
+        if isinstance(stored.get(contest), Mapping):
+            scales[contest].update(dict(stored[contest]))
+    if dataset is None or dataset.empty:
+        return _enforce_temperature_order(scales)
+
+    nested: dict[str, dict[str, dict[str, Any]]] = {"classic": {}, "showdown": {}}
+    for slate_type, nested_key in (("Classic", "classic"), ("Showdown", "showdown")):
+        slate_rows = dataset.loc[dataset["slate_type"] == slate_type]
+        chosen = {
+            contest: float(scales[contest]["temperature"])
+            for contest in CONTEST_TYPES
+        }
+        if not slate_rows.empty:
+            for contest in CONTEST_TYPES:
+                subset = slate_rows.loc[slate_rows["contest_type"] == contest]
+                if subset.empty:
+                    continue
+                best_temp = chosen[contest]
+                best_mae = None
+                for temp in _temperature_grid(contest):
+                    trial = dict(artifact)
+                    trial_scales = {key: dict(value) for key, value in scales.items()}
+                    trial_scales[contest] = dict(trial_scales[contest])
+                    trial_scales[contest]["temperature"] = float(temp)
+                    trial_nested = {
+                        key: {name: dict(params) for name, params in block.items()}
+                        for key, block in nested.items()
+                    }
+                    trial_nested[nested_key] = {
+                        name: dict(scales[name]) for name in CONTEST_TYPES
+                    }
+                    trial_nested[nested_key][contest]["temperature"] = float(temp)
+                    trial_scales[nested_key] = trial_nested[nested_key]
+                    trial_scales["classic"] = trial_nested.get("classic") or nested["classic"]
+                    trial_scales["showdown"] = trial_nested.get("showdown") or nested["showdown"]
+                    trial["contest_types"] = trial_scales
+                    mae = _slate_contest_mae(subset, trial)
+                    if mae is None:
+                        continue
+                    if best_mae is None or mae < best_mae - 1e-12:
+                        best_mae = mae
+                        best_temp = float(temp)
+                chosen[contest] = best_temp
+        cash_t, mid_t, large_t = _ordered_temperatures(
+            chosen["cash"], chosen["mid_gpp"], chosen["large_gpp"]
+        )
+        nested[nested_key] = {
+            contest: dict(scales[contest]) for contest in CONTEST_TYPES
+        }
+        nested[nested_key]["cash"]["temperature"] = cash_t
+        nested[nested_key]["mid_gpp"]["temperature"] = mid_t
+        nested[nested_key]["large_gpp"]["temperature"] = large_t
+
+    # Keep the historical top-level contest_types map for older artifacts.
+    source = nested["classic"] if nested["classic"] else nested["showdown"]
+    if source:
+        for contest in CONTEST_TYPES:
+            scales[contest]["temperature"] = float(source[contest]["temperature"])
+    scales["classic"] = nested["classic"]
+    scales["showdown"] = nested["showdown"]
+    return _enforce_temperature_order(scales)
 
 
 def _classic_cash_regularization(
@@ -1157,12 +1400,18 @@ def _classic_cash_regularization(
     showdown_gpp = int(showdown.get("mid_gpp") or 0) + int(showdown.get("large_gpp") or 0)
     scales = artifact.get("contest_types") or default_model()["contest_types"]
     if classic_cash < 3 and showdown_cash and showdown_gpp:
-        cash_temp = float(scales["cash"]["temperature"])
-        gpp_temp = float(scales["large_gpp"]["temperature"])
+        cash_block = scales.get("classic", scales).get("cash", scales["cash"])
+        gpp_block = scales.get("showdown", scales).get("large_gpp", scales["large_gpp"])
+        mid_block = scales.get("classic", scales).get("mid_gpp", scales["mid_gpp"])
+        cash_temp = float(cash_block["temperature"])
+        gpp_temp = float(gpp_block["temperature"])
         shift = cash_temp / max(gpp_temp, 1e-6)
-        classic_gpp = float(scales["mid_gpp"]["temperature"])
+        classic_gpp = float(mid_block["temperature"])
         blended = 0.35 * cash_temp + 0.65 * (classic_gpp * shift)
-        scales["cash"]["temperature"] = float(np.clip(blended, 0.45, 0.90))
+        blended = float(np.clip(blended, 0.45, 0.90))
+        scales["cash"]["temperature"] = blended
+        if isinstance(scales.get("classic"), dict) and isinstance(scales["classic"].get("cash"), dict):
+            scales["classic"]["cash"]["temperature"] = blended
     return {
         "classic_cash": {
             "method": "blend_showdown_cash_shift_and_classic_cash",
@@ -1468,6 +1717,49 @@ def _classic_position(value: object) -> str:
 
 def _slate_type_label(value: object) -> str:
     return "Showdown" if str(value or "").strip().lower() == "showdown" else "Classic"
+
+
+def _emit(progress_cb: ProgressCb, message: str) -> None:
+    if progress_cb is not None:
+        progress_cb(str(message))
+
+
+def _projection_presence(
+    frame: pd.DataFrame,
+    original: pd.DataFrame,
+) -> tuple[pd.Series, pd.Series]:
+    """Honor live Projection columns, and keep prepared has_proj flags idempotent."""
+    live = None
+    if "Projection" in original.columns or "Projection" in frame.columns:
+        live = pd.to_numeric(_column(frame, ("Projection",)), errors="coerce")
+        if bool(live.notna().any()):
+            return live, live.notna()
+    if "has_proj" in frame.columns:
+        has_proj = pd.to_numeric(frame["has_proj"], errors="coerce").fillna(0.0) > 0.5
+        proj = pd.to_numeric(_column(frame, ("proj_fpts", "Projection")), errors="coerce")
+        return proj, has_proj
+    proj = pd.to_numeric(_column(frame, ("proj_fpts", "Projection")), errors="coerce")
+    return proj, proj.notna()
+
+
+def _vegas_presence(
+    frame: pd.DataFrame,
+    original: pd.DataFrame,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Honor live Vegas columns, and keep prepared has_vegas flags idempotent."""
+    team = pd.to_numeric(_column(frame, ("vegas_team_implied",)), errors="coerce")
+    total = pd.to_numeric(_column(frame, ("vegas_game_total",)), errors="coerce")
+    live_present = (
+        ("vegas_team_implied" in original.columns or "vegas_game_total" in original.columns)
+        and bool(team.notna().any() or total.notna().any())
+        and "has_vegas" not in original.columns
+    )
+    if live_present:
+        return team, total, team.notna() | total.notna()
+    if "has_vegas" in frame.columns:
+        has_vegas = pd.to_numeric(frame["has_vegas"], errors="coerce").fillna(0.0) > 0.5
+        return team, total, has_vegas
+    return team, total, team.notna() | total.notna()
 
 
 def _column(frame: pd.DataFrame, names: Sequence[str]) -> pd.Series:

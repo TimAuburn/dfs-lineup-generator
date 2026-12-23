@@ -51,10 +51,11 @@ def migrate(sqlite_path: Path, include_standings: bool = False) -> int:
             "DATABASE_URL is not set. Add it to the environment, .env, "
             "or Streamlit secrets before migrating.",
             file=sys.stderr,
+            flush=True,
         )
         return 1
     if not sqlite_path.is_file():
-        print(f"SQLite archive not found: {sqlite_path}", file=sys.stderr)
+        print(f"SQLite archive not found: {sqlite_path}", file=sys.stderr, flush=True)
         return 1
 
     tables = list(_DEFAULT_TABLES)
@@ -62,18 +63,22 @@ def migrate(sqlite_path: Path, include_standings: bool = False) -> int:
         tables.append(_STANDINGS_TABLE)
 
     try:
-        for table in tables:
+        print(f"Migrating {len(tables)} archive tables...", flush=True)
+        for index, table in enumerate(tables, start=1):
+            print(f"Migrating table {index}/{len(tables)}: {table}...", flush=True)
             rows = read_sqlite_table(sqlite_path, table)
             upserted = upsert_archive_rows(table, rows)
-            print(f"{table}: read {len(rows)}, upserted {upserted}")
+            print(f"{table}: read {len(rows)}, upserted {upserted}", flush=True)
         if not include_standings:
             skipped = read_sqlite_table(sqlite_path, _STANDINGS_TABLE)
             print(
                 f"{_STANDINGS_TABLE}: skipped by default, read {len(skipped)}, "
-                "upserted 0. Pass --include-standings to migrate opponent lineups."
+                "upserted 0. Pass --include-standings to migrate opponent lineups.",
+                flush=True,
             )
+        print("Migration complete.", flush=True)
     except Exception as exc:  # noqa: BLE001 - CLI should not dump a connection string
-        print("Migration failed: " + redact_secrets(exc), file=sys.stderr)
+        print("Migration failed: " + redact_secrets(exc), file=sys.stderr, flush=True)
         return 1
     return 0
 

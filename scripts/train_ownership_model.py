@@ -28,33 +28,39 @@ from src.ownership_model import (  # noqa: E402
 )
 
 
+def _progress(message: str) -> None:
+    print(message, flush=True)
+
+
 def _print_metrics(fitted: dict) -> None:
     metrics = fitted.get("cv_metrics") or {}
-    print(f"model_version: {fitted.get('model_version')}")
-    print(f"trained_at: {fitted.get('trained_at')}")
-    print(f"source: {fitted.get('source')}")
-    print(f"training_rows: {fitted.get('_dataset_rows', metrics.get('n_rows'))}")
+    print(f"model_version: {fitted.get('model_version')}", flush=True)
+    print(f"trained_at: {fitted.get('trained_at')}", flush=True)
+    print(f"source: {fitted.get('source')}", flush=True)
+    print(f"training_rows: {fitted.get('_dataset_rows', metrics.get('n_rows'))}", flush=True)
     sizes = fitted.get("sample_sizes") or {}
     for slate_type in ("classic", "showdown"):
         block = sizes.get(slate_type) or {}
         print(
             f"{slate_type} samples: slates={block.get('slates', 0)} "
             f"players={block.get('players', 0)} cash={block.get('cash', 0)} "
-            f"mid_gpp={block.get('mid_gpp', 0)} large_gpp={block.get('large_gpp', 0)}"
+            f"mid_gpp={block.get('mid_gpp', 0)} large_gpp={block.get('large_gpp', 0)}",
+            flush=True,
         )
-    print(f"LOSO-CV folds: {metrics.get('folds')}")
-    print(f"held-out MAE: {metrics.get('held_out_mae')}")
-    print(f"held-out Spearman: {metrics.get('held_out_spearman')}")
-    print(f"value-rank baseline MAE: {metrics.get('baseline_mae')}")
-    print(f"value-rank baseline Spearman: {metrics.get('baseline_spearman')}")
+    print(f"LOSO-CV folds: {metrics.get('folds')}", flush=True)
+    print(f"held-out MAE: {metrics.get('held_out_mae')}", flush=True)
+    print(f"held-out Spearman: {metrics.get('held_out_spearman')}", flush=True)
+    print(f"value-rank baseline MAE: {metrics.get('baseline_mae')}", flush=True)
+    print(f"value-rank baseline Spearman: {metrics.get('baseline_spearman')}", flush=True)
     tiers = metrics.get("by_price_tier") or {}
     if tiers:
-        print("calibration by price tier:")
+        print("calibration by price tier:", flush=True)
         for name, row in tiers.items():
             print(
                 f"  {name}: n={row.get('n')} mean_pred={row.get('mean_predicted')} "
                 f"mean_actual={row.get('mean_actual')} mae={row.get('mae')} "
-                f"baseline_mae={row.get('baseline_mae')}"
+                f"baseline_mae={row.get('baseline_mae')}",
+                flush=True,
             )
 
 
@@ -72,6 +78,7 @@ def train(
                     "DATABASE_URL is not set. Add it to the environment, .env, "
                     "or Streamlit secrets before training against Postgres.",
                     file=sys.stderr,
+                    flush=True,
                 )
                 return 1
             db_path = None
@@ -82,16 +89,21 @@ def train(
                     f"SQLite archive not found: {db_path}. "
                     "Writing the default ownership model artifact.",
                     file=sys.stderr,
+                    flush=True,
                 )
                 save_model(default_model(), artifact_path)
-                print(f"wrote {artifact_path}")
+                print(f"wrote {artifact_path}", flush=True)
                 return 0
-        fitted = train_from_database(db_path, model_path=artifact_path)
+        fitted = train_from_database(db_path, model_path=artifact_path, progress_cb=_progress)
         _print_metrics(fitted)
-        print(f"wrote {artifact_path}")
+        print(f"wrote {artifact_path}", flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI should not dump a connection string
-        print("Training failed: " + redact_secrets(exc, resolve_database_url()), file=sys.stderr)
+        print(
+            "Training failed: " + redact_secrets(exc, resolve_database_url()),
+            file=sys.stderr,
+            flush=True,
+        )
         return 1
 
 

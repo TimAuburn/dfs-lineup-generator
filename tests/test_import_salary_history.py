@@ -88,6 +88,8 @@ def test_duplicate_csv_files_are_skipped_by_slate_key(tmp_path, capsys):
     assert len(stored) == len(classic_rows)
     out = capsys.readouterr().out
     assert "Duplicates skipped:" in out
+    assert "Scanning " in out
+    assert "Importing salary file" in out
 
 
 def test_invalid_csv_is_skipped_with_a_warning(tmp_path, capsys):
