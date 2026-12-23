@@ -3,4 +3,5 @@ pandas==3.1.1
 numpy==2.5.4
 pydfs-lineup-optimizer==3.6.1
 python-dotenv==1.2.4
+psycopg[binary]==3.3.10
 PuLP==2.4

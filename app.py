@@ -29,6 +29,7 @@ from src.database import (
     get_chalk_and_cutline_summary,
     get_recent_slates,
     import_standings,
+    redact_secrets,
     save_salary_pool_if_new,
     search_player_performance,
 )
@@ -1847,21 +1848,22 @@ def _archive_salaries(pool: pd.DataFrame | None, slate_type: str) -> str:
             slate_name=str(st.session_state.get("pool_source_name") or "DK salaries"),
         )
     except Exception as exc:  # noqa: BLE001 - lineup generation still stands
-        return f" Salaries were not saved: {exc}"
+        return f" Salaries were not saved: {redact_secrets(exc)}"
     if saved:
         return " Saved player salaries."
     return " Salaries were already saved for this file."
 
 
 def render_archive_view() -> None:
-    """Import DraftKings contest exports and browse the local SQLite archive."""
+    """Import DraftKings contest exports and browse the contest archive."""
     st.header("Historical archive")
     st.caption(
         "Upload a Game Center file named like contest-standings-197055070.csv or .zip. "
         "Contest name, date, entry fee, and contest type come from DraftKings. "
         "A file name without a contest id is stored under its own key. "
         "Importing the same file again is skipped. "
-        "Player salaries are saved when you generate lineups."
+        "Player salaries are saved when you generate lineups. "
+        "The archive uses Postgres when DATABASE_URL is set, otherwise local SQLite."
     )
 
     with st.form("contest_archive_import"):
@@ -1903,7 +1905,7 @@ def render_archive_view() -> None:
                     imported_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 )
             except Exception as exc:  # noqa: BLE001 - show the import error in the page
-                st.error(str(exc))
+                st.error(redact_secrets(exc))
             else:
                 warnings = []
                 for item in (note, result.message):

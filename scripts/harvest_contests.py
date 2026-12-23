@@ -12,7 +12,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.contest_parser import fetch_dk_contest_metadata, parse_contest_export
-from src.database import connect, save_contest
+from src.database import connect, redact_secrets, resolve_database_url, save_contest
 from src.env_config import get_env_key, load_env
 
 DB_PATH = ROOT / "data" / "dfs_tracker.db"
@@ -80,6 +80,13 @@ def run_harvest(
                 return 1
             parsed = parse_contest_export(payload, contest_id, metadata)
             save_contest(parsed["slate"], parsed["players"], parsed["standings"], db_path)
+            _mirror_contest_to_postgres(
+                log_path,
+                contest_id,
+                parsed["slate"],
+                parsed["players"],
+                parsed["standings"],
+            )
         except (OSError, ValueError, HTTPError, URLError, TimeoutError) as exc:
             failed += 1
             _log(log_path, f"{contest_id} {label} failed {exc}")
@@ -145,6 +152,26 @@ class _DraftKingsRedirectHandler(HTTPRedirectHandler):
         if redirected is not None and not _is_draftkings_https(redirected.full_url):
             _strip_cookie(redirected)
         return redirected
+
+
+def _mirror_contest_to_postgres(
+    log_path: Path,
+    contest_id: str,
+    slate: Mapping[str, Any],
+    players: Sequence[Mapping[str, Any]],
+    standings: Sequence[Mapping[str, Any]],
+) -> None:
+    """Copy one harvested contest to Postgres. Local SQLite is already saved."""
+    if not resolve_database_url():
+        return
+    try:
+        save_contest(slate, players, standings)
+    except Exception as exc:  # noqa: BLE001 - local SQLite save already succeeded
+        _log(
+            log_path,
+            f"{contest_id} Postgres write failed; local SQLite copy was kept. "
+            + redact_secrets(exc),
+        )
 
 
 def _monitored_contests(db_path: Path) -> list[tuple[str, str]]:

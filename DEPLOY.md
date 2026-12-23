@@ -36,11 +36,36 @@ and a `.env` file does not override it. The sidebar caption names the source
 — Streamlit secrets, the process environment, or a `.env` file — and does
 not show the key.
 
-## Data and runtime
+## Contest archive
 
-`data/dfs_tracker.db` is the SQLite contest archive. The Community Cloud
-filesystem is ephemeral, so that file is temporary and is reset when the app
-restarts or is redeployed.
+Set `DATABASE_URL` in Streamlit Secrets to a Neon Postgres connection string.
+The app then reads and writes `slates`, `player_performance`,
+`contest_standings`, and `monitored_contests` in that database. `postgres://`
+URLs are accepted. Remote hosts use `sslmode=require` when the URL does not
+already set it.
+
+```toml
+DATABASE_URL = "postgresql://USER:PASSWORD@HOST/DB?sslmode=require"
+```
+
+When `DATABASE_URL` is unset, the app keeps using local SQLite at
+`data/dfs_tracker.db`. The Community Cloud filesystem is ephemeral, so that
+file is temporary unless Postgres is configured.
+
+On the local Windows PC, `scripts/sync_contests.py` and
+`scripts/harvest_contests.py` always write `data/dfs_tracker.db` first. When
+`DATABASE_URL` is set they also upsert the same rows to Postgres. A Postgres
+failure is logged without the connection string, and the local SQLite save is
+kept.
+
+Copy an existing local archive into Neon with:
+
+```bash
+python scripts/migrate_sqlite_to_postgres.py
+```
+
+The script is idempotent. Pass `--sqlite-path` or `--db-path` to read a
+different SQLite file.
 
 Free-tier apps sleep after 12 hours without traffic. The next visit starts
 the app again.
