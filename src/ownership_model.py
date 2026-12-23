@@ -1,0 +1,1436 @@
+"""Supervised DraftKings ownership projections.
+
+Training uses only pre-lock salary, FPPG, and optional live projection / Vegas
+features. Inference loads ``data/ownership_model.json`` and returns slot-legal
+ownership with calibrated low/high bands. Streamlit is not required.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from .database import (
+    DEFAULT_DB_PATH,
+    connect,
+    get_salary_snapshots,
+    redact_secrets,
+    resolve_database_url,
+)
+from .names import person_key
+from .presets import ContestPreset
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MODEL_PATH = ROOT / "data" / "ownership_model.json"
+MODEL_VERSION = "1.0.0"
+SCHEMA_VERSION = 1
+
+CONTEST_TYPES = ("cash", "mid_gpp", "large_gpp")
+CLASSIC_POSITIONS = ("QB", "RB", "WR", "TE", "DST")
+SHOWDOWN_POSITIONS = ("CPT", "FLEX")
+FEATURE_NAMES = (
+    "salary",
+    "salary_pctile",
+    "salary_z",
+    "pos_salary_rank",
+    "pos_salary_z",
+    "avg_fppg",
+    "value",
+    "pos_value_rank",
+    "pos_value_z",
+    "n_games",
+    "n_players",
+    "is_qb",
+    "is_rb",
+    "is_wr",
+    "is_te",
+    "is_dst",
+    "is_cpt",
+    "proj_fpts",
+    "has_proj",
+    "vegas_team_implied",
+    "vegas_game_total",
+    "has_vegas",
+)
+OWN_BUCKETS = (
+    (0.0, 5.0),
+    (5.0, 10.0),
+    (10.0, 20.0),
+    (20.0, 35.0),
+    (35.0, 100.01),
+)
+PRICE_TIERS = (
+    ("low", 0.0, 0.33),
+    ("mid", 0.33, 0.67),
+    ("high", 0.67, 1.01),
+)
+CASH_NAME_TOKENS = (
+    "double up",
+    "double-up",
+    "doubleup",
+    "50/50",
+    "50-50",
+    "5050",
+    "cash",
+)
+MIN_PLAYER_OVERLAP = 0.60
+DATE_WINDOW_DAYS = 6
+CLASSIC_SLOT_TOTAL = 900.0
+SHOWDOWN_CPT_TOTAL = 100.0
+SHOWDOWN_FLEX_TOTAL = 500.0
+PLAYER_CAP = 100.0
+
+
+def contest_type_from_preset(preset: ContestPreset | str) -> str:
+    """Map the active Streamlit preset onto a model contest type."""
+    value = preset.value if isinstance(preset, ContestPreset) else str(preset or "")
+    key = value.strip().lower()
+    if key in {ContestPreset.CLASSIC_CASH.value, ContestPreset.SHOWDOWN_CASH.value, "cash"}:
+        return "cash"
+    if key in {ContestPreset.CLASSIC_LARGE_GPP.value, ContestPreset.SHOWDOWN_GPP.value, "large_gpp"}:
+        return "large_gpp"
+    if key in {ContestPreset.CLASSIC_SMALL_GPP.value, "mid_gpp"}:
+        return "mid_gpp"
+    if "cash" in key:
+        return "cash"
+    if "large" in key:
+        return "large_gpp"
+    return "mid_gpp"
+
+
+def classify_contest_type(slate_name: object = "", total_entries: object = None) -> str:
+    """Cash from the contest name; otherwise mid-field vs large-field GPP."""
+    name = str(slate_name or "").casefold()
+    if any(token in name for token in CASH_NAME_TOKENS):
+        return "cash"
+    entries = _optional_float(total_entries)
+    if entries is not None and entries >= 5000:
+        return "large_gpp"
+    if entries is not None and entries >= 500:
+        return "mid_gpp"
+    if entries is not None and entries > 0:
+        return "mid_gpp"
+    return "mid_gpp"
+
+
+def model_position(slate_type: object, position: object) -> str:
+    """Classic keeps QB/RB/WR/TE/DST. Showdown maps CPT to CPT and everything else to FLEX."""
+    kind = _slate_type_label(slate_type)
+    raw = str(position or "").split("/")[0].strip().upper()
+    if raw == "DEF":
+        raw = "DST"
+    if kind == "Showdown":
+        return "CPT" if raw == "CPT" else "FLEX"
+    return raw if raw in CLASSIC_POSITIONS else raw
+
+
+def default_model() -> dict[str, Any]:
+    """Sensible calibrated weights used when the archive has not been refit yet."""
+    classic_weights = {
+        "salary": 0.18,
+        "salary_pctile": 0.55,
+        "salary_z": 0.22,
+        "pos_salary_rank": -0.35,
+        "pos_salary_z": 0.28,
+        "avg_fppg": 0.42,
+        "value": 0.70,
+        "pos_value_rank": -0.40,
+        "pos_value_z": 0.30,
+        "n_games": -0.04,
+        "n_players": -0.01,
+        "is_qb": 0.0,
+        "is_rb": 0.05,
+        "is_wr": 0.08,
+        "is_te": -0.04,
+        "is_dst": 0.0,
+        "is_cpt": 0.0,
+        "proj_fpts": 0.38,
+        "has_proj": 0.0,
+        "vegas_team_implied": 0.12,
+        "vegas_game_total": 0.04,
+        "has_vegas": 0.0,
+    }
+    cpt_weights = dict(classic_weights)
+    cpt_weights.update({"value": 0.85, "avg_fppg": 0.50, "salary": 0.10, "is_cpt": 0.0})
+    flex_weights = dict(classic_weights)
+    flex_weights.update({"value": 0.62, "salary": 0.14, "pos_salary_rank": -0.28})
+    contest = {
+        "cash": {
+            "temperature": 0.62,
+            "value_sensitivity": 1.35,
+            "salary_sensitivity": 1.15,
+            "upside_lift": 0.0,
+        },
+        "mid_gpp": {
+            "temperature": 1.00,
+            "value_sensitivity": 1.00,
+            "salary_sensitivity": 1.00,
+            "upside_lift": 0.12,
+        },
+        "large_gpp": {
+            "temperature": 1.48,
+            "value_sensitivity": 0.82,
+            "salary_sensitivity": 0.70,
+            "upside_lift": 0.38,
+        },
+    }
+    uncertainty = {
+        "Classic": _default_uncertainty_table(width=7.5),
+        "Showdown": _default_uncertainty_table(width=8.5),
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "model_version": MODEL_VERSION,
+        "trained_at": "2026-12-23T00:00:00Z",
+        "source": "default",
+        "feature_names": list(FEATURE_NAMES),
+        "sample_sizes": {
+            "classic": {"cash": 0, "mid_gpp": 0, "large_gpp": 0, "slates": 0, "players": 0},
+            "showdown": {"cash": 0, "mid_gpp": 0, "large_gpp": 0, "slates": 0, "players": 0},
+        },
+        "regularization": {
+            "classic_cash": {
+                "method": "blend_showdown_cash_shift_and_classic_cash",
+                "classic_cash_samples": 0,
+                "showdown_cash_samples": 0,
+                "showdown_gpp_samples": 0,
+                "note": "Default artifact; refit on the local archive to replace these counts.",
+            }
+        },
+        "models": {
+            "classic": {"weights": classic_weights, "bias": 0.0},
+            "showdown_cpt": {"weights": cpt_weights, "bias": 0.0},
+            "showdown_flex": {"weights": flex_weights, "bias": 0.0},
+        },
+        "contest_types": contest,
+        "uncertainty": uncertainty,
+        "cv_metrics": {
+            "held_out_mae": None,
+            "held_out_spearman": None,
+            "baseline_mae": None,
+            "baseline_spearman": None,
+            "folds": 0,
+        },
+    }
+
+
+def load_model(path: Optional[str | Path] = None) -> dict[str, Any]:
+    """Load a JSON artifact, falling back to the committed default weights."""
+    model_path = Path(path) if path else DEFAULT_MODEL_PATH
+    if not model_path.is_file():
+        return default_model()
+    with model_path.open(encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict) or "models" not in payload:
+        return default_model()
+    merged = default_model()
+    merged.update(payload)
+    return merged
+
+
+def save_model(model: Mapping[str, Any], path: Optional[str | Path] = None) -> Path:
+    """Write a versioned JSON artifact."""
+    model_path = Path(path) if path else DEFAULT_MODEL_PATH
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(model)
+    payload.setdefault("schema_version", SCHEMA_VERSION)
+    payload.setdefault("model_version", MODEL_VERSION)
+    with model_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    return model_path
+
+
+def capped_allocate(
+    scores: Sequence[float],
+    total: float,
+    cap: float = PLAYER_CAP,
+) -> np.ndarray:
+    """Project scores onto a capped simplex: each value in [0, cap], sum = total.
+
+    When ``n * cap < total`` the cap binds and the sum is ``n * cap``. Empty
+    input returns an empty array. Non-finite scores are treated as zero.
+    """
+    values = np.asarray(list(scores), dtype=float)
+    n = int(values.size)
+    if n == 0:
+        return values
+    target = float(total)
+    ceiling = float(cap)
+    if not math.isfinite(target) or target <= 0 or ceiling <= 0:
+        return np.zeros(n, dtype=float)
+    target = min(target, n * ceiling)
+    clean = np.where(np.isfinite(values), values, 0.0)
+    shifted = clean - np.max(clean)
+    weights = np.exp(np.clip(shifted, -60.0, 60.0))
+    if float(weights.sum()) <= 0:
+        weights = np.ones(n, dtype=float)
+    alloc = np.zeros(n, dtype=float)
+    free = np.ones(n, dtype=bool)
+    remaining = target
+    for _ in range(n + 2):
+        if remaining <= 1e-12 or not bool(free.any()):
+            break
+        active = weights[free]
+        mass = float(active.sum())
+        if mass <= 0:
+            share = np.full(int(free.sum()), remaining / float(free.sum()))
+        else:
+            share = remaining * (active / mass)
+        overflow = share > ceiling + 1e-12
+        free_idx = np.flatnonzero(free)
+        if not bool(overflow.any()):
+            alloc[free_idx] = share
+            remaining = 0.0
+            break
+        capped_idx = free_idx[overflow]
+        alloc[capped_idx] = ceiling
+        free[capped_idx] = False
+        remaining = target - float(alloc.sum())
+    alloc = np.clip(alloc, 0.0, ceiling)
+    shortfall = target - float(alloc.sum())
+    if shortfall > 1e-8:
+        room = np.maximum(ceiling - alloc, 0.0)
+        room_total = float(room.sum())
+        if room_total > 0:
+            alloc = alloc + shortfall * (room / room_total)
+    return np.clip(alloc, 0.0, ceiling)
+
+
+def allocate_classic_ownership(frame: pd.DataFrame, scores: Sequence[float]) -> np.ndarray:
+    """Classic slot allocation summing to 900% when the slate is large enough.
+
+    QB 100%, DST 100%, then 200% RB / 300% WR / 100% TE with a 100% player cap,
+    then the remaining 100% FLEX across RB/WR/TE under the residual cap.
+    Tiny slates allocate as much as the player caps allow and do not crash.
+    """
+    n = len(frame)
+    owned = np.zeros(n, dtype=float)
+    if n == 0:
+        return owned
+    positions = [_classic_position(value) for value in frame["position"].tolist()]
+    score_arr = np.asarray(list(scores), dtype=float)
+    if score_arr.size != n:
+        score_arr = np.zeros(n, dtype=float)
+
+    def _fill(mask: np.ndarray, total: float) -> None:
+        idx = np.flatnonzero(mask)
+        if idx.size == 0:
+            return
+        owned[idx] = capped_allocate(score_arr[idx], total, PLAYER_CAP)
+
+    pos_arr = np.asarray(positions)
+    _fill(pos_arr == "QB", 100.0)
+    _fill(pos_arr == "DST", 100.0)
+    skill_targets = {"RB": 200.0, "WR": 300.0, "TE": 100.0}
+    for position, total in skill_targets.items():
+        _fill(pos_arr == position, total)
+
+    flex_mask = np.isin(pos_arr, ["RB", "WR", "TE"])
+    flex_idx = np.flatnonzero(flex_mask)
+    if flex_idx.size:
+        residual_cap = np.maximum(PLAYER_CAP - owned[flex_idx], 0.0)
+        flex_total = min(100.0, float(residual_cap.sum()))
+        if flex_total > 0:
+            extra = _capped_allocate_variable(score_arr[flex_idx], flex_total, residual_cap)
+            owned[flex_idx] = owned[flex_idx] + extra
+    return np.clip(owned, 0.0, PLAYER_CAP)
+
+
+def predict_ownership(
+    players: pd.DataFrame,
+    *,
+    slate_type: str = "Classic",
+    contest_type: str = "mid_gpp",
+    model: Optional[Mapping[str, Any]] = None,
+) -> pd.DataFrame:
+    """Return one row per player with predicted ownership and uncertainty bands."""
+    artifact = dict(model) if model is not None else load_model()
+    kind = _slate_type_label(slate_type)
+    contest = contest_type if contest_type in CONTEST_TYPES else "mid_gpp"
+    prepared = prepare_feature_frame(players, slate_type=kind)
+    if prepared.empty:
+        return prepared
+    if kind == "Showdown":
+        predicted = _predict_showdown(prepared, contest, artifact)
+    else:
+        predicted = _predict_classic(prepared, contest, artifact)
+    bands = _uncertainty_bands(predicted, kind, artifact)
+    predicted["own_low_pct"] = bands[0]
+    predicted["own_high_pct"] = bands[1]
+    predicted["contest_type"] = contest
+    predicted["slate_type"] = kind
+    predicted["model_version"] = str(artifact.get("model_version") or MODEL_VERSION)
+    return predicted
+
+
+def prepare_feature_frame(players: pd.DataFrame, *, slate_type: str = "Classic") -> pd.DataFrame:
+    """Build strictly pre-lock model features from a salary pool or snapshot rows."""
+    if players is None or players.empty:
+        return pd.DataFrame()
+    kind = _slate_type_label(slate_type)
+    frame = players.copy()
+    frame["player_name"] = _column(frame, ("player_name", "Name")).astype(str).str.strip()
+    frame["team"] = _column(frame, ("team", "TeamAbbrev")).astype(str).str.strip().str.upper()
+    raw_position = _column(frame, ("position", "RosterSlot", "Roster Position", "Position"))
+    frame["position"] = [model_position(kind, value) for value in raw_position]
+    frame["salary"] = pd.to_numeric(_column(frame, ("salary", "Salary")), errors="coerce")
+    frame["avg_fppg"] = pd.to_numeric(
+        _column(frame, ("avg_fppg", "AvgPointsPerGame")), errors="coerce"
+    )
+    frame["proj_fpts"] = pd.to_numeric(
+        _column(frame, ("proj_fpts", "Projection")), errors="coerce"
+    )
+    frame["vegas_team_implied"] = pd.to_numeric(
+        _column(frame, ("vegas_team_implied",)), errors="coerce"
+    )
+    frame["vegas_game_total"] = pd.to_numeric(
+        _column(frame, ("vegas_game_total",)), errors="coerce"
+    )
+    frame = frame.loc[
+        frame["player_name"].ne("")
+        & frame["team"].ne("")
+        & frame["position"].ne("")
+        & frame["salary"].notna()
+    ].copy()
+    if frame.empty:
+        return frame
+    frame = frame.drop_duplicates(["player_name", "team", "position"], keep="first")
+    n_players = int(len(frame))
+    n_games = _n_games(frame)
+    salary = frame["salary"].astype(float)
+    fppg = frame["avg_fppg"].fillna(0.0).astype(float)
+    proj = frame["proj_fpts"]
+    blended_points = proj.where(proj.notna(), fppg).astype(float)
+    value = blended_points / (salary / 1000.0).replace(0.0, np.nan)
+    value = value.fillna(0.0)
+    frame["salary_pctile"] = salary.rank(method="average", pct=True).fillna(0.5)
+    frame["salary_z"] = _zscore(salary)
+    frame["avg_fppg"] = fppg
+    frame["value"] = value
+    frame["n_games"] = float(n_games)
+    frame["n_players"] = float(n_players)
+    frame["pos_salary_rank"] = frame.groupby("position")["salary"].rank(
+        method="average", ascending=False
+    )
+    frame["pos_salary_z"] = frame.groupby("position")["salary"].transform(_zscore)
+    frame["pos_value_rank"] = frame.groupby("position")["value"].rank(
+        method="average", ascending=False
+    )
+    frame["pos_value_z"] = frame.groupby("position")["value"].transform(_zscore)
+    frame["is_qb"] = (frame["position"] == "QB").astype(float)
+    frame["is_rb"] = (frame["position"] == "RB").astype(float)
+    frame["is_wr"] = (frame["position"] == "WR").astype(float)
+    frame["is_te"] = (frame["position"] == "TE").astype(float)
+    frame["is_dst"] = (frame["position"] == "DST").astype(float)
+    frame["is_cpt"] = (frame["position"] == "CPT").astype(float)
+    frame["has_proj"] = frame["proj_fpts"].notna().astype(float)
+    frame["proj_fpts"] = frame["proj_fpts"].fillna(0.0)
+    frame["has_vegas"] = (
+        frame["vegas_team_implied"].notna() | frame["vegas_game_total"].notna()
+    ).astype(float)
+    frame["vegas_team_implied"] = frame["vegas_team_implied"].fillna(0.0)
+    frame["vegas_game_total"] = frame["vegas_game_total"].fillna(0.0)
+    frame["slate_type"] = kind
+    return frame.reset_index(drop=True)
+
+
+def apply_predictions_to_pool(
+    pool: pd.DataFrame,
+    predictions: pd.DataFrame,
+    *,
+    showdown: bool,
+    override_keys: Optional[Iterable[tuple[str, str]]] = None,
+) -> pd.DataFrame:
+    """Write model ownership onto salary rows the user has not overridden."""
+    if pool is None or pool.empty:
+        return pool
+    updated = pool.copy()
+    if "Ownership" not in updated.columns:
+        updated["Ownership"] = pd.Series(pd.NA, index=updated.index, dtype="Float64")
+    for column in ("OwnLow", "OwnHigh", "CptOwn", "ContestType"):
+        if column not in updated.columns:
+            updated[column] = pd.Series(pd.NA, index=updated.index, dtype="Float64") if column != "ContestType" else ""
+    if predictions is None or predictions.empty:
+        return updated
+    overrides = set(override_keys or ())
+    lookup = _prediction_lookup(predictions, showdown=showdown)
+    contest = ""
+    if "contest_type" in predictions.columns and len(predictions):
+        contest = str(predictions["contest_type"].iloc[0] or "")
+    for idx, row in updated.iterrows():
+        key = person_key(row.get("Name"), row.get("TeamAbbrev"), row.get("Position"))
+        slot = _pool_slot(row, showdown=showdown)
+        payload = lookup.get((key, slot)) or lookup.get((key, "FLEX" if showdown else slot))
+        if payload is None:
+            continue
+        displayed = payload["predicted_own_pct"]
+        if key in overrides:
+            current = pd.to_numeric(row.get("Ownership"), errors="coerce")
+            if pd.notna(current):
+                displayed = float(current) * 100.0 if float(current) <= 1.0 else float(current)
+        low = min(payload["own_low_pct"], displayed)
+        high = max(payload["own_high_pct"], displayed)
+        updated.at[idx, "OwnLow"] = max(0.0, low) / 100.0
+        updated.at[idx, "OwnHigh"] = min(100.0, high) / 100.0
+        updated.at[idx, "ContestType"] = contest
+        if showdown:
+            cpt_payload = lookup.get((key, "CPT"))
+            if cpt_payload is not None:
+                updated.at[idx, "CptOwn"] = cpt_payload["predicted_own_pct"] / 100.0
+        if key in overrides:
+            continue
+        updated.at[idx, "Ownership"] = payload["predicted_own_pct"] / 100.0
+    return updated
+
+
+def prediction_rows_from_predictions(
+    predictions: pd.DataFrame,
+    *,
+    slate_key: str,
+    slate_date: str = "",
+    predicted_at: str = "",
+) -> list[dict[str, Any]]:
+    """Turn a prediction frame into ``ownership_predictions`` rows."""
+    if predictions is None or predictions.empty or not str(slate_key or "").strip():
+        return []
+    stamp = str(predicted_at or "").strip() or datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    rows: list[dict[str, Any]] = []
+    for _, row in predictions.iterrows():
+        rows.append(
+            {
+                "slate_key": str(slate_key).strip(),
+                "slate_type": str(row.get("slate_type") or "Classic"),
+                "slate_date": str(slate_date or row.get("slate_date") or "") or None,
+                "contest_type": str(row.get("contest_type") or "mid_gpp"),
+                "player_name": str(row.get("player_name") or "").strip(),
+                "position": str(row.get("position") or "").strip(),
+                "team": str(row.get("team") or "").strip().upper(),
+                "predicted_own_pct": _optional_float(row.get("predicted_own_pct")),
+                "own_low_pct": _optional_float(row.get("own_low_pct")),
+                "own_high_pct": _optional_float(row.get("own_high_pct")),
+                "model_version": str(row.get("model_version") or MODEL_VERSION),
+                "predicted_at": stamp,
+            }
+        )
+    return [row for row in rows if row["player_name"] and row["position"] and row["team"]]
+
+
+def ownership_prediction_fingerprint(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Stable fingerprint so Streamlit reruns do not rewrite unchanged predictions."""
+    if not rows:
+        return ""
+    parts = [
+        str(rows[0].get("slate_key") or ""),
+        str(rows[0].get("contest_type") or ""),
+        str(rows[0].get("model_version") or ""),
+    ]
+    for row in rows:
+        parts.append(
+            "|".join(
+                (
+                    str(row.get("player_name") or ""),
+                    str(row.get("team") or ""),
+                    str(row.get("position") or ""),
+                    _fmt_num(row.get("predicted_own_pct")),
+                    _fmt_num(row.get("own_low_pct")),
+                    _fmt_num(row.get("own_high_pct")),
+                )
+            )
+        )
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def player_pool_export_frame(editor_frame: pd.DataFrame, *, contest_type: str) -> pd.DataFrame:
+    """Player-pool CSV for Portfolio Studio, including ownership bands."""
+    if editor_frame is None or editor_frame.empty:
+        return pd.DataFrame(
+            columns=[
+                "Name",
+                "Position",
+                "TeamAbbrev",
+                "Salary",
+                "Proj Own %",
+                "Own Low %",
+                "Own High %",
+                "Contest Type",
+            ]
+        )
+    frame = editor_frame.copy()
+    export = pd.DataFrame(
+        {
+            "Name": frame.get("Name"),
+            "Position": frame.get("Position"),
+            "TeamAbbrev": frame.get("TeamAbbrev"),
+            "Salary": frame.get("Salary"),
+            "Projection": frame.get("Projection") if "Projection" in frame.columns else pd.NA,
+            "Proj Own %": frame.get("Ownership %") if "Ownership %" in frame.columns else pd.NA,
+            "Own Low %": frame.get("Own Low %") if "Own Low %" in frame.columns else pd.NA,
+            "Own High %": frame.get("Own High %") if "Own High %" in frame.columns else pd.NA,
+            "Contest Type": contest_type,
+        }
+    )
+    if "CPT Own %" in frame.columns:
+        export["CPT Own %"] = frame["CPT Own %"]
+    return export
+
+
+def load_training_frames(
+    db_path: Optional[str | Path] = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Read salary snapshots, slates, and player results from SQLite or Postgres."""
+    snapshots = get_salary_snapshots(db_path=db_path)
+    conn = connect(db_path)
+    try:
+        slates = pd.read_sql_query("SELECT * FROM slates", conn) if _is_sqlite(conn) else _query_frame(conn, "SELECT * FROM slates")
+        players = (
+            pd.read_sql_query("SELECT * FROM player_performance", conn)
+            if _is_sqlite(conn)
+            else _query_frame(conn, "SELECT * FROM player_performance")
+        )
+    finally:
+        conn.close()
+    return snapshots, slates, players
+
+
+def build_training_dataset(
+    snapshots: pd.DataFrame,
+    slates: pd.DataFrame,
+    performances: pd.DataFrame,
+) -> pd.DataFrame:
+    """Join snapshots to contest ownership without leaking post-lock features.
+
+    A snapshot matches a contest when at least 60% of players overlap and the
+    contest date is within six days of the snapshot date.
+    """
+    if snapshots is None or snapshots.empty or slates is None or slates.empty:
+        return pd.DataFrame()
+    if performances is None or performances.empty:
+        return pd.DataFrame()
+    snap = snapshots.copy()
+    contest = slates.copy()
+    results = performances.copy()
+    snap["slate_type"] = snap["slate_type"].map(_slate_type_label)
+    contest["slate_type"] = contest["slate_type"].map(_slate_type_label)
+    rows: list[dict[str, Any]] = []
+    grouped_snaps = list(snap.groupby("slate_key", sort=False))
+    for slate_key, snap_rows in grouped_snaps:
+        snap_type = _slate_type_label(snap_rows["slate_type"].iloc[0])
+        snap_date = _parse_date(snap_rows["slate_date"].iloc[0] if "slate_date" in snap_rows.columns else "")
+        snap_ids = _player_identities(snap_rows, snap_type, salary=True)
+        best = None
+        best_overlap = 0.0
+        for _, slate in contest.iterrows():
+            if _slate_type_label(slate.get("slate_type")) != snap_type:
+                continue
+            contest_date = _parse_date(slate.get("contest_date"))
+            if snap_date and contest_date:
+                if abs((contest_date - snap_date).days) > DATE_WINDOW_DAYS:
+                    continue
+            contest_players = results.loc[results["contest_id"] == slate.get("contest_id")]
+            if contest_players.empty:
+                continue
+            contest_ids = _player_identities(contest_players, snap_type, salary=False)
+            overlap = _overlap_ratio(snap_ids, contest_ids)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best = (slate, contest_players)
+        if best is None or best_overlap < MIN_PLAYER_OVERLAP:
+            continue
+        slate, contest_players = best
+        contest_type = classify_contest_type(slate.get("slate_name"), slate.get("total_entries"))
+        actual = _actual_ownership_lookup(contest_players, snap_type)
+        features = prepare_feature_frame(snap_rows, slate_type=snap_type)
+        for _, player in features.iterrows():
+            actual_pct = _match_actual(actual, player, snap_type)
+            if actual_pct is None:
+                continue
+            record = player.to_dict()
+            record.update(
+                {
+                    "slate_key": slate_key,
+                    "slate_date": str(snap_rows["slate_date"].iloc[0] or slate.get("contest_date") or ""),
+                    "contest_id": slate.get("contest_id"),
+                    "contest_type": contest_type,
+                    "actual_own_pct": actual_pct,
+                    "overlap": best_overlap,
+                    "slate_name": slate.get("slate_name"),
+                    "total_entries": slate.get("total_entries"),
+                }
+            )
+            rows.append(record)
+    return pd.DataFrame(rows)
+
+
+def train_model(
+    dataset: pd.DataFrame,
+    *,
+    base_model: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Fit contest-type scales and linear score weights on a training dataset."""
+    artifact = dict(base_model) if base_model is not None else default_model()
+    artifact["trained_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    artifact["source"] = "archive"
+    sample_sizes = _sample_sizes(dataset)
+    artifact["sample_sizes"] = sample_sizes
+    if dataset is None or dataset.empty:
+        artifact["source"] = "default"
+        return artifact
+    artifact["models"]["classic"] = _fit_score_model(
+        dataset.loc[dataset["slate_type"] == "Classic"],
+        artifact["models"]["classic"],
+    )
+    showdown = dataset.loc[dataset["slate_type"] == "Showdown"]
+    artifact["models"]["showdown_cpt"] = _fit_score_model(
+        showdown.loc[showdown["position"] == "CPT"],
+        artifact["models"]["showdown_cpt"],
+    )
+    artifact["models"]["showdown_flex"] = _fit_score_model(
+        showdown.loc[showdown["position"] == "FLEX"],
+        artifact["models"]["showdown_flex"],
+    )
+    artifact["contest_types"] = _fit_contest_scales(dataset, artifact)
+    artifact["regularization"] = _classic_cash_regularization(sample_sizes, artifact)
+    return artifact
+
+
+def leave_one_slate_date_out_cv(
+    dataset: pd.DataFrame,
+    *,
+    base_model: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Leave-one-slate-date-out CV with MAE, Spearman, and a value-rank baseline."""
+    empty = {
+        "held_out_mae": None,
+        "held_out_spearman": None,
+        "baseline_mae": None,
+        "baseline_spearman": None,
+        "folds": 0,
+        "by_price_tier": {},
+        "residuals": pd.DataFrame(),
+        "predictions": pd.DataFrame(),
+    }
+    if dataset is None or dataset.empty or "slate_date" not in dataset.columns:
+        return empty
+    dates = [value for value in sorted({str(v) for v in dataset["slate_date"].fillna("")}) if value]
+    if len(dates) < 2:
+        return empty
+    held_rows: list[pd.DataFrame] = []
+    for holdout in dates:
+        train = dataset.loc[dataset["slate_date"].astype(str) != holdout]
+        test = dataset.loc[dataset["slate_date"].astype(str) == holdout]
+        if train.empty or test.empty:
+            continue
+        fitted = train_model(train, base_model=base_model)
+        fold = _predict_dataset(test, fitted)
+        fold["baseline_own_pct"] = _value_rank_baseline(test)
+        held_rows.append(fold)
+    if not held_rows:
+        return empty
+    held = pd.concat(held_rows, ignore_index=True)
+    metrics = {
+        "held_out_mae": _mae(held["predicted_own_pct"], held["actual_own_pct"]),
+        "held_out_spearman": _spearman(held["predicted_own_pct"], held["actual_own_pct"]),
+        "baseline_mae": _mae(held["baseline_own_pct"], held["actual_own_pct"]),
+        "baseline_spearman": _spearman(held["baseline_own_pct"], held["actual_own_pct"]),
+        "folds": len(held_rows),
+        "by_price_tier": _calibration_by_price_tier(held),
+        "residuals": held,
+        "predictions": held,
+    }
+    return metrics
+
+
+def fit_uncertainty(residuals: pd.DataFrame) -> dict[str, Any]:
+    """Empirical 15th/85th residual quantiles by slate type and ownership bucket."""
+    tables = {
+        "Classic": _default_uncertainty_table(width=7.5),
+        "Showdown": _default_uncertainty_table(width=8.5),
+    }
+    if residuals is None or residuals.empty:
+        return tables
+    frame = residuals.copy()
+    frame["residual"] = pd.to_numeric(frame["actual_own_pct"], errors="coerce") - pd.to_numeric(
+        frame["predicted_own_pct"], errors="coerce"
+    )
+    for slate_type in ("Classic", "Showdown"):
+        subset = frame.loc[frame["slate_type"] == slate_type]
+        buckets = []
+        for low, high in OWN_BUCKETS:
+            bucket = subset.loc[
+                (subset["predicted_own_pct"] >= low) & (subset["predicted_own_pct"] < high)
+            ]
+            values = pd.to_numeric(bucket["residual"], errors="coerce").dropna()
+            if len(values) >= 4:
+                q_low = float(np.quantile(values.to_numpy(), 0.15))
+                q_high = float(np.quantile(values.to_numpy(), 0.85))
+            else:
+                q_low, q_high = -tables[slate_type][0]["half_width"], tables[slate_type][0]["half_width"]
+            buckets.append(
+                {
+                    "pred_low": low,
+                    "pred_high": high,
+                    "residual_q15": q_low,
+                    "residual_q85": q_high,
+                    "half_width": max(abs(q_low), abs(q_high), 1.0),
+                    "n": int(len(values)),
+                }
+            )
+        tables[slate_type] = buckets
+    return tables
+
+
+def train_from_database(
+    db_path: Optional[str | Path] = None,
+    *,
+    model_path: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Load the archive, run LOSO-CV, fit the final model, and write the artifact."""
+    snapshots, slates, players = load_training_frames(db_path)
+    dataset = build_training_dataset(snapshots, slates, players)
+    cv = leave_one_slate_date_out_cv(dataset)
+    fitted = train_model(dataset)
+    residuals = cv.get("residuals")
+    if isinstance(residuals, pd.DataFrame) and not residuals.empty:
+        fitted["uncertainty"] = fit_uncertainty(residuals)
+        final_pred = _predict_dataset(dataset, fitted)
+        fitted["uncertainty"] = fit_uncertainty(
+            final_pred.assign(
+                residual=final_pred["actual_own_pct"] - final_pred["predicted_own_pct"]
+            )
+            if residuals.empty
+            else residuals
+        )
+    fitted["cv_metrics"] = {
+        "held_out_mae": cv.get("held_out_mae"),
+        "held_out_spearman": held_or_none(cv.get("held_out_spearman")),
+        "baseline_mae": cv.get("baseline_mae"),
+        "baseline_spearman": held_or_none(cv.get("baseline_spearman")),
+        "folds": cv.get("folds") or 0,
+        "by_price_tier": cv.get("by_price_tier") or {},
+        "n_rows": 0 if dataset is None else int(len(dataset)),
+        "n_dates": 0
+        if dataset is None or dataset.empty
+        else int(dataset["slate_date"].nunique()),
+    }
+    save_model(fitted, model_path)
+    fitted["_cv"] = cv
+    fitted["_dataset_rows"] = 0 if dataset is None else int(len(dataset))
+    return fitted
+
+
+def resolve_training_db_path(
+    sqlite_path: Optional[str | Path] = None,
+    *,
+    use_database_url: bool = False,
+) -> Optional[Path]:
+    """Prefer an explicit SQLite path. ``None`` means use DATABASE_URL helpers."""
+    if use_database_url:
+        if not resolve_database_url():
+            raise RuntimeError("DATABASE_URL is not set.")
+        return None
+    path = Path(sqlite_path) if sqlite_path else DEFAULT_DB_PATH
+    return path
+
+
+def concentration_stats(values: Sequence[float]) -> dict[str, float]:
+    """Top-player share and entropy of a non-negative ownership vector."""
+    arr = np.asarray(list(values), dtype=float)
+    arr = np.clip(arr, 0.0, None)
+    total = float(arr.sum())
+    if total <= 0 or arr.size == 0:
+        return {"top_share": 0.0, "entropy": 0.0, "hhi": 0.0}
+    probs = arr / total
+    entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0))))
+    return {
+        "top_share": float(np.max(probs)),
+        "entropy": entropy,
+        "hhi": float(np.sum(probs * probs)),
+    }
+
+
+def held_or_none(value: object) -> Optional[float]:
+    number = _optional_float(value)
+    return number
+
+
+# ---------------------------------------------------------------------------
+# Internals
+# ---------------------------------------------------------------------------
+
+
+def _predict_classic(frame: pd.DataFrame, contest: str, artifact: Mapping[str, Any]) -> pd.DataFrame:
+    scores = _score_players(frame, artifact["models"]["classic"], contest, artifact)
+    owned = allocate_classic_ownership(frame, scores)
+    out = frame.copy()
+    out["predicted_own_pct"] = owned
+    return out
+
+
+def _predict_showdown(frame: pd.DataFrame, contest: str, artifact: Mapping[str, Any]) -> pd.DataFrame:
+    out = frame.copy()
+    owned = np.zeros(len(out), dtype=float)
+    cpt_mask = out["position"].eq("CPT").to_numpy()
+    flex_mask = out["position"].eq("FLEX").to_numpy()
+    if bool(cpt_mask.any()):
+        scores = _score_players(out.loc[cpt_mask], artifact["models"]["showdown_cpt"], contest, artifact)
+        owned[cpt_mask] = capped_allocate(scores, SHOWDOWN_CPT_TOTAL, PLAYER_CAP)
+    if bool(flex_mask.any()):
+        scores = _score_players(out.loc[flex_mask], artifact["models"]["showdown_flex"], contest, artifact)
+        owned[flex_mask] = capped_allocate(scores, SHOWDOWN_FLEX_TOTAL, PLAYER_CAP)
+    out["predicted_own_pct"] = owned
+    return out
+
+
+def _scaled_feature_matrix(frame: pd.DataFrame) -> np.ndarray:
+    """Scale raw pre-lock features onto a comparable range before scoring."""
+    columns = []
+    for name in FEATURE_NAMES:
+        column = pd.to_numeric(frame[name], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        if name == "salary":
+            column = column / 1000.0
+        elif name in {"avg_fppg", "proj_fpts", "vegas_team_implied", "vegas_game_total"}:
+            column = column / 10.0
+        elif name == "n_games":
+            column = column / 10.0
+        elif name == "n_players":
+            column = column / 50.0
+        elif name in {"pos_salary_rank", "pos_value_rank"}:
+            column = column / 10.0
+        columns.append(column)
+    return np.column_stack(columns) if columns else np.zeros((len(frame), 0))
+
+
+def _score_players(
+    frame: pd.DataFrame,
+    spec: Mapping[str, Any],
+    contest: str,
+    artifact: Mapping[str, Any],
+) -> np.ndarray:
+    weights = spec.get("weights") or {}
+    bias = float(spec.get("bias") or 0.0)
+    scales = (artifact.get("contest_types") or {}).get(contest) or {}
+    temperature = max(float(scales.get("temperature") or 1.0), 0.15)
+    value_sensitivity = float(scales.get("value_sensitivity") or 1.0)
+    salary_sensitivity = float(scales.get("salary_sensitivity") or 1.0)
+    upside_lift = float(scales.get("upside_lift") or 0.0)
+    matrix = _scaled_feature_matrix(frame)
+    weight_vec = []
+    for name in FEATURE_NAMES:
+        weight = float(weights.get(name) or 0.0)
+        if name in {"value", "pos_value_z", "avg_fppg", "proj_fpts"}:
+            weight *= value_sensitivity
+        if name in {"salary", "salary_pctile", "salary_z", "pos_salary_z", "pos_salary_rank"}:
+            weight *= salary_sensitivity
+        weight_vec.append(weight)
+    scores = bias + matrix @ np.asarray(weight_vec, dtype=float)
+    if upside_lift:
+        value = pd.to_numeric(frame["value"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        salary_pctile = pd.to_numeric(frame["salary_pctile"], errors="coerce").fillna(0.5).to_numpy(dtype=float)
+        scores = scores + upside_lift * value * (1.0 - salary_pctile)
+    return scores / temperature
+
+
+def _uncertainty_bands(
+    predicted: pd.DataFrame,
+    slate_type: str,
+    artifact: Mapping[str, Any],
+) -> tuple[np.ndarray, np.ndarray]:
+    tables = (artifact.get("uncertainty") or {}).get(slate_type) or _default_uncertainty_table()
+    lows = []
+    highs = []
+    for value in predicted["predicted_own_pct"].tolist():
+        pred = float(value)
+        q15, q85 = _bucket_quantiles(tables, pred)
+        low = min(pred, max(0.0, pred + q15))
+        high = max(pred, min(100.0, pred + q85))
+        low = min(low, pred)
+        high = max(high, pred)
+        lows.append(low)
+        highs.append(high)
+    return np.asarray(lows, dtype=float), np.asarray(highs, dtype=float)
+
+
+def _bucket_quantiles(tables: Sequence[Mapping[str, Any]], predicted: float) -> tuple[float, float]:
+    for bucket in tables:
+        if float(bucket.get("pred_low", 0.0)) <= predicted < float(bucket.get("pred_high", 100.01)):
+            q15 = float(bucket.get("residual_q15", -float(bucket.get("half_width") or 8.0)))
+            q85 = float(bucket.get("residual_q85", float(bucket.get("half_width") or 8.0)))
+            if q15 > 0:
+                q15 = -abs(q15)
+            if q85 < 0:
+                q85 = abs(q85)
+            return q15, q85
+    return -8.0, 8.0
+
+
+def _capped_allocate_variable(
+    scores: Sequence[float],
+    total: float,
+    caps: Sequence[float],
+) -> np.ndarray:
+    values = np.asarray(list(scores), dtype=float)
+    ceilings = np.clip(np.asarray(list(caps), dtype=float), 0.0, PLAYER_CAP)
+    n = int(values.size)
+    if n == 0:
+        return values
+    target = min(float(total), float(ceilings.sum()))
+    if target <= 0:
+        return np.zeros(n, dtype=float)
+    clean = np.where(np.isfinite(values), values, 0.0)
+    shifted = clean - np.max(clean)
+    weights = np.exp(np.clip(shifted, -60.0, 60.0))
+    alloc = np.zeros(n, dtype=float)
+    free = ceilings > 1e-12
+    remaining = target
+    for _ in range(n + 2):
+        if remaining <= 1e-12 or not bool(free.any()):
+            break
+        active = weights[free]
+        mass = float(active.sum())
+        share = (
+            np.full(int(free.sum()), remaining / float(free.sum()))
+            if mass <= 0
+            else remaining * (active / mass)
+        )
+        free_idx = np.flatnonzero(free)
+        overflow = share > ceilings[free_idx] + 1e-12
+        if not bool(overflow.any()):
+            alloc[free_idx] = share
+            remaining = 0.0
+            break
+        capped_idx = free_idx[overflow]
+        alloc[capped_idx] = ceilings[capped_idx]
+        free[capped_idx] = False
+        remaining = target - float(alloc.sum())
+    alloc = np.minimum(np.clip(alloc, 0.0, None), ceilings)
+    shortfall = target - float(alloc.sum())
+    if shortfall > 1e-8:
+        room = np.maximum(ceilings - alloc, 0.0)
+        room_total = float(room.sum())
+        if room_total > 0:
+            alloc = alloc + shortfall * (room / room_total)
+    return np.minimum(np.clip(alloc, 0.0, None), ceilings)
+
+
+def _fit_score_model(dataset: pd.DataFrame, spec: Mapping[str, Any]) -> dict[str, Any]:
+    weights = dict(spec.get("weights") or {})
+    bias = float(spec.get("bias") or 0.0)
+    if dataset is None or dataset.empty or "actual_own_pct" not in dataset.columns:
+        return {"weights": weights, "bias": bias}
+    frame = dataset.dropna(subset=["actual_own_pct"]).copy()
+    if len(frame) < 8:
+        return {"weights": weights, "bias": bias}
+    x = _scaled_feature_matrix(frame)
+    y = pd.to_numeric(frame["actual_own_pct"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    # Ridge-regularized linear fit toward the default weights.
+    xtx = x.T @ x
+    ridge = 8.0 * np.eye(xtx.shape[0])
+    prior = np.array([float(weights.get(name) or 0.0) for name in FEATURE_NAMES], dtype=float)
+    try:
+        fitted = np.linalg.solve(xtx + ridge, x.T @ y + ridge @ prior)
+    except np.linalg.LinAlgError:
+        fitted = prior
+    new_weights = {name: float(fitted[i]) for i, name in enumerate(FEATURE_NAMES)}
+    return {"weights": new_weights, "bias": bias}
+
+
+def _fit_contest_scales(dataset: pd.DataFrame, artifact: Mapping[str, Any]) -> dict[str, Any]:
+    scales = {key: dict(value) for key, value in (artifact.get("contest_types") or {}).items()}
+    defaults = default_model()["contest_types"]
+    for contest in CONTEST_TYPES:
+        scales.setdefault(contest, dict(defaults[contest]))
+    if dataset is None or dataset.empty:
+        return scales
+    observed = {}
+    for contest in CONTEST_TYPES:
+        subset = dataset.loc[dataset["contest_type"] == contest]
+        if subset.empty:
+            continue
+        stats = []
+        for _, group in subset.groupby(["slate_key", "contest_id"], sort=False):
+            stats.append(concentration_stats(group["actual_own_pct"].tolist()))
+        if not stats:
+            continue
+        observed[contest] = {
+            "entropy": float(np.mean([item["entropy"] for item in stats])),
+            "top_share": float(np.mean([item["top_share"] for item in stats])),
+            "n": int(len(subset)),
+        }
+    # Keep cash tighter than large-field GPP even when sample sizes are small.
+    if "cash" in observed and "large_gpp" in observed:
+        if observed["cash"]["entropy"] > observed["large_gpp"]["entropy"]:
+            scales["cash"]["temperature"] = min(float(scales["cash"]["temperature"]), 0.70)
+            scales["large_gpp"]["temperature"] = max(float(scales["large_gpp"]["temperature"]), 1.35)
+        else:
+            cash_temp = 0.55 + 0.25 * (observed["cash"]["entropy"] / max(observed["large_gpp"]["entropy"], 1e-6))
+            scales["cash"]["temperature"] = float(np.clip(cash_temp, 0.45, 0.85))
+            scales["large_gpp"]["temperature"] = float(
+                np.clip(1.25 + 0.4 * observed["large_gpp"]["entropy"] / max(observed["cash"]["entropy"], 1e-6), 1.20, 1.80)
+            )
+    elif "cash" in observed:
+        scales["cash"]["temperature"] = min(float(scales["cash"]["temperature"]), 0.70)
+    elif "large_gpp" in observed:
+        scales["large_gpp"]["temperature"] = max(float(scales["large_gpp"]["temperature"]), 1.35)
+    return scales
+
+
+def _classic_cash_regularization(
+    sample_sizes: Mapping[str, Any],
+    artifact: Mapping[str, Any],
+) -> dict[str, Any]:
+    classic = sample_sizes.get("classic") or {}
+    showdown = sample_sizes.get("showdown") or {}
+    classic_cash = int(classic.get("cash") or 0)
+    showdown_cash = int(showdown.get("cash") or 0)
+    showdown_gpp = int(showdown.get("mid_gpp") or 0) + int(showdown.get("large_gpp") or 0)
+    scales = artifact.get("contest_types") or default_model()["contest_types"]
+    if classic_cash < 3 and showdown_cash and showdown_gpp:
+        cash_temp = float(scales["cash"]["temperature"])
+        gpp_temp = float(scales["large_gpp"]["temperature"])
+        shift = cash_temp / max(gpp_temp, 1e-6)
+        classic_gpp = float(scales["mid_gpp"]["temperature"])
+        blended = 0.35 * cash_temp + 0.65 * (classic_gpp * shift)
+        scales["cash"]["temperature"] = float(np.clip(blended, 0.45, 0.90))
+    return {
+        "classic_cash": {
+            "method": "blend_showdown_cash_shift_and_classic_cash",
+            "classic_cash_samples": classic_cash,
+            "showdown_cash_samples": showdown_cash,
+            "showdown_gpp_samples": showdown_gpp,
+            "note": (
+                "Classic Cash is regularized toward the Showdown Cash-to-GPP "
+                "temperature shift when Classic Cash contests are scarce."
+            ),
+        }
+    }
+
+
+def _sample_sizes(dataset: pd.DataFrame) -> dict[str, Any]:
+    sizes = {
+        "classic": {"cash": 0, "mid_gpp": 0, "large_gpp": 0, "slates": 0, "players": 0},
+        "showdown": {"cash": 0, "mid_gpp": 0, "large_gpp": 0, "slates": 0, "players": 0},
+    }
+    if dataset is None or dataset.empty:
+        return sizes
+    for slate_type, key in (("Classic", "classic"), ("Showdown", "showdown")):
+        subset = dataset.loc[dataset["slate_type"] == slate_type]
+        sizes[key]["players"] = int(len(subset))
+        sizes[key]["slates"] = int(subset["slate_key"].nunique()) if not subset.empty else 0
+        for contest in CONTEST_TYPES:
+            sizes[key][contest] = int((subset["contest_type"] == contest).sum())
+    return sizes
+
+
+def _predict_dataset(dataset: pd.DataFrame, model: Mapping[str, Any]) -> pd.DataFrame:
+    rows: list[pd.DataFrame] = []
+    group_cols = ["slate_key", "contest_type", "slate_type"]
+    if "contest_id" in dataset.columns:
+        group_cols.append("contest_id")
+    for _, group in dataset.groupby(group_cols, sort=False):
+        predicted = predict_ownership(
+            group,
+            slate_type=str(group["slate_type"].iloc[0]),
+            contest_type=str(group["contest_type"].iloc[0]),
+            model=model,
+        )
+        merged = group.reset_index(drop=True).copy()
+        lookup = {
+            (str(row.player_name), str(row.team), str(row.position)): row
+            for row in predicted.itertuples(index=False)
+        }
+        preds = []
+        lows = []
+        highs = []
+        for _, player in merged.iterrows():
+            hit = lookup.get((str(player["player_name"]), str(player["team"]), str(player["position"])))
+            preds.append(None if hit is None else float(hit.predicted_own_pct))
+            lows.append(None if hit is None else float(hit.own_low_pct))
+            highs.append(None if hit is None else float(hit.own_high_pct))
+        merged["predicted_own_pct"] = preds
+        merged["own_low_pct"] = lows
+        merged["own_high_pct"] = highs
+        rows.append(merged)
+    if not rows:
+        return dataset.copy()
+    return pd.concat(rows, ignore_index=True)
+
+
+def _value_rank_baseline(dataset: pd.DataFrame) -> list[float]:
+    values: list[float] = []
+    group_cols = ["slate_key", "contest_type", "slate_type"]
+    assigned = pd.Series(np.nan, index=dataset.index, dtype=float)
+    for _, group in dataset.groupby(group_cols, sort=False):
+        kind = str(group["slate_type"].iloc[0])
+        scores = pd.to_numeric(group["value"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        if kind == "Showdown":
+            owned = np.zeros(len(group), dtype=float)
+            positions = group["position"].tolist()
+            cpt_idx = [i for i, pos in enumerate(positions) if pos == "CPT"]
+            flex_idx = [i for i, pos in enumerate(positions) if pos == "FLEX"]
+            if cpt_idx:
+                owned[cpt_idx] = capped_allocate(scores[cpt_idx], SHOWDOWN_CPT_TOTAL)
+            if flex_idx:
+                owned[flex_idx] = capped_allocate(scores[flex_idx], SHOWDOWN_FLEX_TOTAL)
+        else:
+            owned = allocate_classic_ownership(group, scores)
+        assigned.loc[group.index] = owned
+    return [float(assigned.loc[idx]) if pd.notna(assigned.loc[idx]) else 0.0 for idx in dataset.index]
+
+
+def _calibration_by_price_tier(held: pd.DataFrame) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+    if held is None or held.empty:
+        return report
+    pctile = pd.to_numeric(held.get("salary_pctile"), errors="coerce").fillna(0.5)
+    for name, low, high in PRICE_TIERS:
+        mask = (pctile >= low) & (pctile < high)
+        subset = held.loc[mask]
+        if subset.empty:
+            continue
+        report[name] = {
+            "n": int(len(subset)),
+            "mean_predicted": float(pd.to_numeric(subset["predicted_own_pct"], errors="coerce").mean()),
+            "mean_actual": float(pd.to_numeric(subset["actual_own_pct"], errors="coerce").mean()),
+            "mae": _mae(subset["predicted_own_pct"], subset["actual_own_pct"]),
+            "baseline_mae": _mae(subset["baseline_own_pct"], subset["actual_own_pct"]),
+        }
+    return report
+
+
+def _prediction_lookup(
+    predictions: pd.DataFrame,
+    *,
+    showdown: bool,
+) -> dict[tuple[tuple[str, str], str], dict[str, float]]:
+    lookup: dict[tuple[tuple[str, str], str], dict[str, float]] = {}
+    for _, row in predictions.iterrows():
+        key = person_key(row.get("player_name"), row.get("team"), row.get("position"))
+        slot = str(row.get("position") or "")
+        payload = {
+            "predicted_own_pct": float(row.get("predicted_own_pct") or 0.0),
+            "own_low_pct": float(row.get("own_low_pct") or 0.0),
+            "own_high_pct": float(row.get("own_high_pct") or 0.0),
+        }
+        lookup[(key, slot)] = payload
+        if showdown and slot == "FLEX":
+            lookup[(key, "")] = payload
+    return lookup
+
+
+def _pool_slot(row: Mapping[str, Any], *, showdown: bool) -> str:
+    if not showdown:
+        return model_position("Classic", row.get("Position") or row.get("Roster Position"))
+    raw = row.get("RosterSlot")
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)) or str(raw).strip() == "":
+        raw = row.get("Roster Position")
+    slot = str(raw or "").split("/")[0].strip().upper()
+    return "CPT" if slot == "CPT" else "FLEX"
+
+
+def _player_identities(frame: pd.DataFrame, slate_type: str, *, salary: bool) -> set[tuple[str, str]]:
+    identities: set[tuple[str, str]] = set()
+    name_col = "player_name" if "player_name" in frame.columns else "Name"
+    team_col = "team" if "team" in frame.columns else "TeamAbbrev"
+    pos_col = "position" if "position" in frame.columns else "Position"
+    for _, row in frame.iterrows():
+        position = model_position(slate_type, row.get(pos_col))
+        if slate_type == "Showdown" and salary and position == "CPT":
+            continue
+        key = person_key(row.get(name_col), row.get(team_col), row.get(pos_col))
+        if key[0]:
+            identities.add(key)
+    return identities
+
+
+def _overlap_ratio(left: set[tuple[str, str]], right: set[tuple[str, str]]) -> float:
+    if not left or not right:
+        return 0.0
+    inter = len(left & right)
+    return inter / float(max(len(left), len(right)))
+
+
+def _actual_ownership_lookup(players: pd.DataFrame, slate_type: str) -> dict[tuple[str, str, str], float]:
+    lookup: dict[tuple[str, str, str], float] = {}
+    for _, row in players.iterrows():
+        own = _ownership_to_pct(row.get("ownership_pct"))
+        if own is None:
+            continue
+        name = str(row.get("player_name") or "").strip()
+        team = str(row.get("team") or "").strip().upper()
+        position = model_position(slate_type, row.get("position"))
+        key_name = person_key(name, team or None, row.get("position"))[0]
+        lookup[(key_name, team, position)] = own
+        lookup[(key_name, "", position)] = own
+        lookup[(key_name, team, "")] = own
+        lookup[(key_name, "", "")] = own
+    return lookup
+
+
+def _match_actual(
+    lookup: Mapping[tuple[str, str, str], float],
+    player: Mapping[str, Any],
+    slate_type: str,
+) -> Optional[float]:
+    key_name = person_key(player.get("player_name"), player.get("team"), player.get("position"))[0]
+    team = str(player.get("team") or "").strip().upper()
+    position = model_position(slate_type, player.get("position"))
+    for candidate in (
+        (key_name, team, position),
+        (key_name, "", position),
+        (key_name, team, ""),
+        (key_name, "", ""),
+    ):
+        if candidate in lookup:
+            return float(lookup[candidate])
+    if slate_type == "Showdown":
+        football = str(player.get("position") or "")
+        for candidate in ((key_name, team, football), (key_name, "", football)):
+            if candidate in lookup:
+                return float(lookup[candidate])
+    return None
+
+
+def _ownership_to_pct(value: object) -> Optional[float]:
+    number = _optional_float(value)
+    if number is None:
+        return None
+    if number <= 1.0:
+        return number * 100.0
+    return number
+
+
+def _n_games(frame: pd.DataFrame) -> int:
+    if "game_info" in frame.columns:
+        games = {str(value).split()[0] for value in frame["game_info"].fillna("") if str(value).strip()}
+        if games:
+            return len(games)
+    if "Game Info" in frame.columns:
+        games = {str(value).split()[0] for value in frame["Game Info"].fillna("") if str(value).strip()}
+        if games:
+            return len(games)
+    teams = {str(value).strip().upper() for value in frame.get("team", []) if str(value).strip()}
+    return max(1, len(teams) // 2) if teams else 1
+
+
+def _classic_position(value: object) -> str:
+    raw = str(value or "").split("/")[0].strip().upper()
+    return "DST" if raw == "DEF" else raw
+
+
+def _slate_type_label(value: object) -> str:
+    return "Showdown" if str(value or "").strip().lower() == "showdown" else "Classic"
+
+
+def _column(frame: pd.DataFrame, names: Sequence[str]) -> pd.Series:
+    for name in names:
+        if name in frame.columns:
+            return frame[name]
+    return pd.Series([None] * len(frame), index=frame.index)
+
+
+def _zscore(series: pd.Series) -> pd.Series:
+    values = pd.to_numeric(series, errors="coerce").astype(float)
+    std = float(values.std(ddof=0) or 0.0)
+    if std <= 1e-12:
+        return pd.Series(np.zeros(len(values)), index=values.index)
+    return (values - float(values.mean())) / std
+
+
+def _parse_date(value: object) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.strptime(text[:19] if "T" in fmt else text[:10], fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _optional_float(value: object) -> Optional[float]:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(number):
+        return None
+    return number
+
+
+def _fmt_num(value: object) -> str:
+    number = _optional_float(value)
+    return "" if number is None else f"{number:.4f}"
+
+
+def _mae(predicted: Sequence[Any], actual: Sequence[Any]) -> Optional[float]:
+    pred = pd.to_numeric(pd.Series(list(predicted)), errors="coerce")
+    truth = pd.to_numeric(pd.Series(list(actual)), errors="coerce")
+    mask = pred.notna() & truth.notna()
+    if not bool(mask.any()):
+        return None
+    return float(np.mean(np.abs(pred[mask].to_numpy() - truth[mask].to_numpy())))
+
+
+def _spearman(predicted: Sequence[Any], actual: Sequence[Any]) -> Optional[float]:
+    pred = pd.to_numeric(pd.Series(list(predicted)), errors="coerce")
+    truth = pd.to_numeric(pd.Series(list(actual)), errors="coerce")
+    mask = pred.notna() & truth.notna()
+    if int(mask.sum()) < 2:
+        return None
+    corr = pred[mask].rank().corr(truth[mask].rank())
+    if corr is None or (isinstance(corr, float) and pd.isna(corr)):
+        return None
+    return float(corr)
+
+
+def _default_uncertainty_table(width: float = 8.0) -> list[dict[str, Any]]:
+    rows = []
+    for low, high in OWN_BUCKETS:
+        half = width if high <= 20 else width + 2.0
+        rows.append(
+            {
+                "pred_low": low,
+                "pred_high": high,
+                "residual_q15": -half,
+                "residual_q85": half,
+                "half_width": half,
+                "n": 0,
+            }
+        )
+    return rows
+
+
+def _is_sqlite(conn: Any) -> bool:
+    return conn.__class__.__name__ == "Connection" or hasattr(conn, "row_factory") and not hasattr(conn, "_conn")
+
+
+def _query_frame(conn: Any, sql: str) -> pd.DataFrame:
+    cursor = conn.execute(sql)
+    columns = [str(item[0]) for item in (cursor.description or ())]
+    rows = cursor.fetchall()
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    if isinstance(rows[0], Mapping):
+        return pd.DataFrame(list(rows), columns=columns)
+    return pd.DataFrame([tuple(row) for row in rows], columns=columns)
+
+
+def safe_training_error(exc: BaseException) -> str:
+    """Redact credentials from a training or database error."""
+    return redact_secrets(exc, resolve_database_url())

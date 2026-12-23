@@ -282,6 +282,7 @@ def postgres_url(monkeypatch):
         conn.execute("DROP TABLE IF EXISTS player_performance")
         conn.execute("DROP TABLE IF EXISTS monitored_contests")
         conn.execute("DROP TABLE IF EXISTS salary_snapshots")
+        conn.execute("DROP TABLE IF EXISTS ownership_predictions")
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
     yield _LIVE_URL
@@ -290,6 +291,7 @@ def postgres_url(monkeypatch):
         conn.execute("DROP TABLE IF EXISTS player_performance")
         conn.execute("DROP TABLE IF EXISTS monitored_contests")
         conn.execute("DROP TABLE IF EXISTS salary_snapshots")
+        conn.execute("DROP TABLE IF EXISTS ownership_predictions")
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
 
@@ -323,6 +325,7 @@ def test_live_postgres_schema_upserts_and_public_queries(postgres_url):
         "contest_standings",
         "monitored_contests",
         "salary_snapshots",
+        "ownership_predictions",
     } <= tables
     assert index is not None
     assert "content_hash is not null" in index["indexdef"].lower()

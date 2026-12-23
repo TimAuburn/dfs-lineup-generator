@@ -73,8 +73,9 @@ Copy an existing local archive into Neon with:
 python scripts/migrate_sqlite_to_postgres.py
 ```
 
-By default the script migrates `slates`, `monitored_contests`, and
-`player_performance`, and prints that `contest_standings` was skipped. The
+By default the script migrates `slates`, `monitored_contests`,
+`player_performance`, `salary_snapshots`, and `ownership_predictions`, and
+prints that `contest_standings` was skipped. The
 script is idempotent. Pass `--sqlite-path` or `--db-path` to read a different
 SQLite file. Pass `--include-standings` only after upgrading to a paid
 database that can hold every opponent lineup:

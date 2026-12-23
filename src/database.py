@@ -96,11 +96,33 @@ CREATE TABLE IF NOT EXISTS salary_snapshots (
     imported_at TEXT NOT NULL,
     UNIQUE (slate_key, player_name, team, position)
 );
+
+CREATE TABLE IF NOT EXISTS ownership_predictions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slate_key TEXT NOT NULL,
+    slate_type TEXT NOT NULL,
+    slate_date TEXT,
+    contest_type TEXT NOT NULL,
+    player_name TEXT NOT NULL,
+    position TEXT NOT NULL,
+    team TEXT NOT NULL,
+    predicted_own_pct REAL,
+    own_low_pct REAL,
+    own_high_pct REAL,
+    model_version TEXT NOT NULL,
+    predicted_at TEXT NOT NULL,
+    UNIQUE (slate_key, contest_type, player_name, team, position)
+);
 """
 
 _SALARY_SNAPSHOT_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_salary_snapshots_date_type
 ON salary_snapshots (slate_date, slate_type)
+"""
+
+_OWNERSHIP_PREDICTION_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_ownership_predictions_date_type_contest
+ON ownership_predictions (slate_date, slate_type, contest_type)
 """
 
 _PG_SCHEMA = """
@@ -168,6 +190,23 @@ CREATE TABLE IF NOT EXISTS salary_snapshots (
     vegas_spread DOUBLE PRECISION,
     imported_at TEXT NOT NULL,
     UNIQUE (slate_key, player_name, team, position)
+);
+
+CREATE TABLE IF NOT EXISTS ownership_predictions (
+    id BIGSERIAL PRIMARY KEY,
+    slate_key TEXT NOT NULL,
+    slate_type TEXT NOT NULL,
+    slate_date TEXT,
+    contest_type TEXT NOT NULL,
+    player_name TEXT NOT NULL,
+    position TEXT NOT NULL,
+    team TEXT NOT NULL,
+    predicted_own_pct DOUBLE PRECISION,
+    own_low_pct DOUBLE PRECISION,
+    own_high_pct DOUBLE PRECISION,
+    model_version TEXT NOT NULL,
+    predicted_at TEXT NOT NULL,
+    UNIQUE (slate_key, contest_type, player_name, team, position)
 );
 """
 
@@ -358,6 +397,7 @@ def _connect_sqlite(path: Optional[str | Path] = None) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(_SCHEMA)
     conn.execute(_SALARY_SNAPSHOT_INDEX_SQL)
+    conn.execute(_OWNERSHIP_PREDICTION_INDEX_SQL)
     _migrate_player_identity(conn)
     _migrate_slate_archive(conn)
     return conn
@@ -405,6 +445,7 @@ def _ensure_postgres_schema(conn: Any) -> None:
             conn.execute(sql)
     conn.execute(_PG_HASH_INDEX_SQL)
     conn.execute(_SALARY_SNAPSHOT_INDEX_SQL)
+    conn.execute(_OWNERSHIP_PREDICTION_INDEX_SQL)
     conn.commit()
 
 
@@ -742,6 +783,254 @@ def _salary_snapshot_tuple(row: Mapping[str, Any]) -> tuple[Any, ...]:
         _optional_float(row.get("vegas_spread")),
         imported_at,
     )
+
+
+_OWNERSHIP_PREDICTION_UPSERT_SQL = """
+INSERT INTO ownership_predictions (
+    slate_key, slate_type, slate_date, contest_type, player_name, position,
+    team, predicted_own_pct, own_low_pct, own_high_pct, model_version, predicted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (slate_key, contest_type, player_name, team, position) DO UPDATE SET
+    slate_type = excluded.slate_type,
+    slate_date = excluded.slate_date,
+    predicted_own_pct = excluded.predicted_own_pct,
+    own_low_pct = excluded.own_low_pct,
+    own_high_pct = excluded.own_high_pct,
+    model_version = excluded.model_version,
+    predicted_at = excluded.predicted_at
+"""
+
+
+def save_ownership_predictions(
+    rows: Sequence[Mapping[str, Any]],
+    db_path: Optional[str | Path] = None,
+) -> int:
+    """Upsert pre-lock ownership predictions for one or more slates."""
+    payload = [_ownership_prediction_tuple(row) for row in rows]
+    if not payload:
+        return 0
+
+    def _save(conn: Any) -> int:
+        with conn:
+            conn.executemany(_OWNERSHIP_PREDICTION_UPSERT_SQL, payload)
+        return len(payload)
+
+    return _with_connection(db_path, _save)
+
+
+def get_ownership_predictions(
+    slate_key: Optional[str] = None,
+    slate_date: Optional[str] = None,
+    slate_type: Optional[str] = None,
+    contest_type: Optional[str] = None,
+    db_path: Optional[str | Path] = None,
+) -> pd.DataFrame:
+    """Ownership prediction rows, optionally filtered."""
+    key = str(slate_key or "").strip()
+    date = str(slate_date or "").strip()
+    kind = str(slate_type or "").strip()
+    contest = str(contest_type or "").strip()
+    query = """
+        SELECT
+            slate_key, slate_type, slate_date, contest_type, player_name,
+            position, team, predicted_own_pct, own_low_pct, own_high_pct,
+            model_version, predicted_at
+        FROM ownership_predictions
+        WHERE (? = '' OR slate_key = ?)
+          AND (? = '' OR slate_date = ?)
+          AND (? = '' OR slate_type = ?)
+          AND (? = '' OR contest_type = ?)
+        ORDER BY slate_date, slate_type, contest_type, player_name, team, position
+    """
+    return _read_frame(query, (key, key, date, date, kind, kind, contest, contest), db_path)
+
+
+def get_ownership_accuracy_summary(
+    db_path: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Held-out MAE and Spearman of saved predictions versus post-slate ownership.
+
+    Predictions match a contest when player-set overlap is at least 60% and the
+    contest date is within six days of the prediction slate date.
+    """
+    predictions = get_ownership_predictions(db_path=db_path)
+    empty = {
+        "matched_slates": 0,
+        "matched_players": 0,
+        "mae": None,
+        "spearman": None,
+        "by_contest_type": {},
+        "empty": True,
+        "note": "No predicted slates have post-slate results yet.",
+    }
+    if predictions.empty:
+        return empty
+
+    def _load(conn: Any) -> tuple[pd.DataFrame, pd.DataFrame]:
+        slates = _read_sql(conn, "SELECT contest_id, slate_name, slate_type, contest_date FROM slates")
+        players = _read_sql(
+            conn,
+            "SELECT contest_id, player_name, position, team, ownership_pct FROM player_performance",
+        )
+        return slates, players
+
+    slates, performances = _with_connection(db_path, _load)
+    matched = _match_predictions_to_actuals(predictions, slates, performances)
+    if matched.empty:
+        return empty
+    mae = _mae_values(matched["predicted_own_pct"], matched["actual_own_pct"])
+    spearman = _spearman_values(matched["predicted_own_pct"], matched["actual_own_pct"])
+    by_contest: dict[str, Any] = {}
+    for contest, group in matched.groupby("contest_type"):
+        by_contest[str(contest)] = {
+            "matched_players": int(len(group)),
+            "matched_slates": int(group["slate_key"].nunique()),
+            "mae": _mae_values(group["predicted_own_pct"], group["actual_own_pct"]),
+            "spearman": _spearman_values(group["predicted_own_pct"], group["actual_own_pct"]),
+        }
+    return {
+        "matched_slates": int(matched["slate_key"].nunique()),
+        "matched_players": int(len(matched)),
+        "mae": mae,
+        "spearman": spearman,
+        "by_contest_type": by_contest,
+        "empty": False,
+        "note": "",
+    }
+
+
+def persist_ownership_predictions_local_first(
+    rows: Sequence[Mapping[str, Any]],
+    sqlite_path: Optional[str | Path] = None,
+) -> tuple[int, Optional[str]]:
+    """Write SQLite first, then mirror to Postgres when ``DATABASE_URL`` is set."""
+    path = Path(sqlite_path) if sqlite_path else DEFAULT_DB_PATH
+    saved = save_ownership_predictions(rows, path)
+    database_url = resolve_database_url()
+    if not database_url:
+        return saved, None
+    try:
+        save_ownership_predictions(rows)
+    except Exception as exc:  # noqa: BLE001 - local SQLite save already succeeded
+        return saved, redact_secrets(exc, database_url)
+    return saved, None
+
+
+def _ownership_prediction_tuple(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    slate_key = str(row.get("slate_key") or "").strip()
+    player_name = str(row.get("player_name") or "").strip()
+    position = str(row.get("position") or "").strip()
+    team = str(row.get("team") or "").strip().upper()
+    contest_type = str(row.get("contest_type") or "").strip()
+    model_version = str(row.get("model_version") or "").strip()
+    if not slate_key or not player_name or not position or not team or not contest_type or not model_version:
+        raise ValueError(
+            "ownership prediction rows need slate_key, contest_type, player_name, "
+            "team, position, and model_version"
+        )
+    return (
+        slate_key,
+        str(row.get("slate_type") or "").strip() or "Classic",
+        _blank_to_none(row.get("slate_date")),
+        contest_type,
+        player_name,
+        position,
+        team,
+        _optional_float(row.get("predicted_own_pct")),
+        _optional_float(row.get("own_low_pct")),
+        _optional_float(row.get("own_high_pct")),
+        model_version,
+        _import_timestamp(str(row.get("predicted_at") or "")),
+    )
+
+
+def _read_sql(conn: Any, sql: str) -> pd.DataFrame:
+    if isinstance(conn, sqlite3.Connection):
+        return pd.read_sql_query(sql, conn)
+    cursor = conn.execute(sql)
+    return _rows_to_frame(cursor)
+
+
+def _match_predictions_to_actuals(
+    predictions: pd.DataFrame,
+    slates: pd.DataFrame,
+    performances: pd.DataFrame,
+) -> pd.DataFrame:
+    from .ownership_model import (
+        DATE_WINDOW_DAYS,
+        MIN_PLAYER_OVERLAP,
+        _actual_ownership_lookup,
+        _match_actual,
+        _overlap_ratio,
+        _parse_date,
+        _player_identities,
+        _slate_type_label,
+    )
+
+    if slates is None or slates.empty or performances is None or performances.empty:
+        return pd.DataFrame()
+    rows: list[dict[str, Any]] = []
+    grouped = predictions.groupby(["slate_key", "contest_type"], sort=False)
+    for (slate_key, contest_type), pred_rows in grouped:
+        snap_type = _slate_type_label(pred_rows["slate_type"].iloc[0])
+        snap_date = _parse_date(pred_rows["slate_date"].iloc[0] if "slate_date" in pred_rows.columns else "")
+        snap_ids = _player_identities(pred_rows, snap_type, salary=True)
+        best = None
+        best_overlap = 0.0
+        for _, slate in slates.iterrows():
+            if _slate_type_label(slate.get("slate_type")) != snap_type:
+                continue
+            contest_date = _parse_date(slate.get("contest_date"))
+            if snap_date and contest_date and abs((contest_date - snap_date).days) > DATE_WINDOW_DAYS:
+                continue
+            contest_players = performances.loc[performances["contest_id"] == slate.get("contest_id")]
+            if contest_players.empty:
+                continue
+            contest_ids = _player_identities(contest_players, snap_type, salary=False)
+            overlap = _overlap_ratio(snap_ids, contest_ids)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best = contest_players
+        if best is None or best_overlap < MIN_PLAYER_OVERLAP:
+            continue
+        actual = _actual_ownership_lookup(best, snap_type)
+        for _, player in pred_rows.iterrows():
+            actual_pct = _match_actual(actual, player, snap_type)
+            predicted = _optional_float(player.get("predicted_own_pct"))
+            if actual_pct is None or predicted is None:
+                continue
+            rows.append(
+                {
+                    "slate_key": slate_key,
+                    "contest_type": contest_type,
+                    "player_name": player.get("player_name"),
+                    "predicted_own_pct": predicted,
+                    "actual_own_pct": actual_pct,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _mae_values(predicted: Sequence[Any], actual: Sequence[Any]) -> Optional[float]:
+    pred = pd.to_numeric(pd.Series(list(predicted)), errors="coerce")
+    truth = pd.to_numeric(pd.Series(list(actual)), errors="coerce")
+    mask = pred.notna() & truth.notna()
+    if not bool(mask.any()):
+        return None
+    diff = (pred[mask] - truth[mask]).abs()
+    return float(diff.mean())
+
+
+def _spearman_values(predicted: Sequence[Any], actual: Sequence[Any]) -> Optional[float]:
+    pred = pd.to_numeric(pd.Series(list(predicted)), errors="coerce")
+    truth = pd.to_numeric(pd.Series(list(actual)), errors="coerce")
+    mask = pred.notna() & truth.notna()
+    if int(mask.sum()) < 2:
+        return None
+    corr = pred[mask].rank().corr(truth[mask].rank())
+    if corr is None or pd.isna(corr):
+        return None
+    return float(corr)
 
 
 def _optional_float(value: object) -> Optional[float]:
@@ -1182,6 +1471,7 @@ ARCHIVE_TABLES = (
     "player_performance",
     "contest_standings",
     "salary_snapshots",
+    "ownership_predictions",
 )
 
 
@@ -1301,6 +1591,11 @@ def upsert_archive_rows(
                 conn.executemany(
                     _SALARY_SNAPSHOT_UPSERT_SQL,
                     [_salary_snapshot_tuple(row) for row in rows],
+                )
+            elif table == "ownership_predictions":
+                conn.executemany(
+                    _OWNERSHIP_PREDICTION_UPSERT_SQL,
+                    [_ownership_prediction_tuple(row) for row in rows],
                 )
             else:
                 conn.executemany(

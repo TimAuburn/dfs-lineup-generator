@@ -131,12 +131,14 @@ def test_default_migration_skips_contest_standings(tmp_path, monkeypatch, capsys
         ("monitored_contests", 1),
         ("player_performance", 1),
         ("salary_snapshots", 0),
+        ("ownership_predictions", 0),
     ]
     out = capsys.readouterr().out
     assert "slates: read 1, upserted 1" in out
     assert "monitored_contests: read 1, upserted 1" in out
     assert "player_performance: read 1, upserted 1" in out
     assert "salary_snapshots: read 0, upserted 0" in out
+    assert "ownership_predictions: read 0, upserted 0" in out
     assert "contest_standings: skipped by default, read 1, upserted 0" in out
     assert "--include-standings" in out
 
@@ -162,6 +164,7 @@ def test_include_standings_flag_migrates_contest_standings(tmp_path, monkeypatch
         ("monitored_contests", 1),
         ("player_performance", 1),
         ("salary_snapshots", 0),
+        ("ownership_predictions", 0),
         ("contest_standings", 1),
     ]
     out = capsys.readouterr().out
@@ -177,6 +180,7 @@ def _reset_live_postgres() -> None:
         conn.execute("DROP TABLE IF EXISTS player_performance")
         conn.execute("DROP TABLE IF EXISTS monitored_contests")
         conn.execute("DROP TABLE IF EXISTS salary_snapshots")
+        conn.execute("DROP TABLE IF EXISTS ownership_predictions")
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
 
@@ -213,6 +217,7 @@ def test_migration_skips_standings_by_default_and_is_idempotent(
     assert "monitored_contests: read 1, upserted 1" in first
     assert "player_performance: read 1, upserted 1" in first
     assert "salary_snapshots: read 0, upserted 0" in first
+    assert "ownership_predictions: read 0, upserted 0" in first
     assert "contest_standings: skipped by default, read 1, upserted 0" in first
 
     assert migrate_mod.migrate(db_path) == 0
