@@ -1,8 +1,8 @@
 """Copy the local SQLite contest archive into DATABASE_URL.
 
 Safe to run more than once. Existing Postgres rows are updated in place.
-By default this copies slates, monitored_contests, player_performance, and
-salary_snapshots.
+By default this copies slates, monitored_contests, player_performance,
+salary_snapshots, and ownership_predictions.
 Opponent lineups in contest_standings stay on local SQLite unless
 --include-standings is passed.
 
@@ -36,6 +36,7 @@ _DEFAULT_TABLES = (
     "monitored_contests",
     "player_performance",
     "salary_snapshots",
+    "ownership_predictions",
 )
 _STANDINGS_TABLE = "contest_standings"
 

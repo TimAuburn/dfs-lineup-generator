@@ -1,0 +1,181 @@
+{
+  "contest_types": {
+    "cash": {
+      "salary_sensitivity": 1.15,
+      "temperature": 0.62,
+      "upside_lift": 0.0,
+      "value_sensitivity": 1.35
+    },
+    "large_gpp": {
+      "salary_sensitivity": 0.7,
+      "temperature": 1.48,
+      "upside_lift": 0.38,
+      "value_sensitivity": 0.82
+    },
+    "mid_gpp": {
+      "salary_sensitivity": 1.0,
+      "temperature": 1.0,
+      "upside_lift": 0.12,
+      "value_sensitivity": 1.0
+    }
+  },
+  "cv_metrics": {
+    "baseline_mae": null,
+    "baseline_spearman": null,
+    "folds": 0,
+    "held_out_mae": null,
+    "held_out_spearman": null
+  },
+  "feature_names": [
+    "salary",
+    "salary_pctile",
+    "salary_z",
+    "pos_salary_rank",
+    "pos_salary_z",
+    "avg_fppg",
+    "value",
+    "pos_value_rank",
+    "pos_value_z",
+    "n_games",
+    "n_players",
+    "is_qb",
+    "is_rb",
+    "is_wr",
+    "is_te",
+    "is_dst",
+    "is_cpt",
+    "proj_fpts",
+    "has_proj",
+    "vegas_team_implied",
+    "vegas_game_total",
+    "has_vegas"
+  ],
+  "model_version": "1.0.0",
+  "models": {
+    "classic": {
+      "bias": 0.0,
+      "weights": {
+        "avg_fppg": 0.42,
+        "has_proj": 0.0,
+        "has_vegas": 0.0,
+        "is_cpt": 0.0,
+        "is_dst": 0.0,
+        "is_qb": 0.0,
+        "is_rb": 0.05,
+        "is_te": -0.04,
+        "is_wr": 0.08,
+        "n_games": -0.04,
+        "n_players": -0.01,
+        "pos_salary_rank": -0.35,
+        "pos_salary_z": 0.28,
+        "pos_value_rank": -0.4,
+        "pos_value_z": 0.3,
+        "proj_fpts": 0.38,
+        "salary": 0.18,
+        "salary_pctile": 0.55,
+        "salary_z": 0.22,
+        "value": 0.7,
+        "vegas_game_total": 0.04,
+        "vegas_team_implied": 0.12
+      }
+    },
+    "showdown_cpt": {
+      "bias": 0.0,
+      "weights": {
+        "avg_fppg": 0.5,
+        "has_proj": 0.0,
+        "has_vegas": 0.0,
+        "is_cpt": 0.0,
+        "is_dst": 0.0,
+        "is_qb": 0.0,
+        "is_rb": 0.05,
+        "is_te": -0.04,
+        "is_wr": 0.08,
+        "n_games": -0.04,
+        "n_players": -0.01,
+        "pos_salary_rank": -0.35,
+        "pos_salary_z": 0.28,
+        "pos_value_rank": -0.4,
+        "pos_value_z": 0.3,
+        "proj_fpts": 0.38,
+        "salary": 0.1,
+        "salary_pctile": 0.55,
+        "salary_z": 0.22,
+        "value": 0.85,
+        "vegas_game_total": 0.04,
+        "vegas_team_implied": 0.12
+      }
+    },
+    "showdown_flex": {
+      "bias": 0.0,
+      "weights": {
+        "avg_fppg": 0.42,
+        "has_proj": 0.0,
+        "has_vegas": 0.0,
+        "is_cpt": 0.0,
+        "is_dst": 0.0,
+        "is_qb": 0.0,
+        "is_rb": 0.05,
+        "is_te": -0.04,
+        "is_wr": 0.08,
+        "n_games": -0.04,
+        "n_players": -0.01,
+        "pos_salary_rank": -0.28,
+        "pos_salary_z": 0.28,
+        "pos_value_rank": -0.4,
+        "pos_value_z": 0.3,
+        "proj_fpts": 0.38,
+        "salary": 0.14,
+        "salary_pctile": 0.55,
+        "salary_z": 0.22,
+        "value": 0.62,
+        "vegas_game_total": 0.04,
+        "vegas_team_implied": 0.12
+      }
+    }
+  },
+  "regularization": {
+    "classic_cash": {
+      "classic_cash_samples": 0,
+      "method": "blend_showdown_cash_shift_and_classic_cash",
+      "note": "Default artifact; refit on the local archive to replace these counts.",
+      "showdown_cash_samples": 0,
+      "showdown_gpp_samples": 0
+    }
+  },
+  "sample_sizes": {
+    "classic": {
+      "cash": 0,
+      "large_gpp": 0,
+      "mid_gpp": 0,
+      "players": 0,
+      "slates": 0
+    },
+    "showdown": {
+      "cash": 0,
+      "large_gpp": 0,
+      "mid_gpp": 0,
+      "players": 0,
+      "slates": 0
+    }
+  },
+  "schema_version": 1,
+  "source": "default",
+  "trained_at": "2026-12-23T00:00:00Z",
+  "uncertainty": {
+    "Classic": [
+      {"half_width": 7.5, "n": 0, "pred_high": 5.0, "pred_low": 0.0, "residual_q15": -7.5, "residual_q85": 7.5},
+      {"half_width": 7.5, "n": 0, "pred_high": 10.0, "pred_low": 5.0, "residual_q15": -7.5, "residual_q85": 7.5},
+      {"half_width": 7.5, "n": 0, "pred_high": 20.0, "pred_low": 10.0, "residual_q15": -7.5, "residual_q85": 7.5},
+      {"half_width": 9.5, "n": 0, "pred_high": 35.0, "pred_low": 20.0, "residual_q15": -9.5, "residual_q85": 9.5},
+      {"half_width": 9.5, "n": 0, "pred_high": 100.01, "pred_low": 35.0, "residual_q15": -9.5, "residual_q85": 9.5}
+    ],
+    "Showdown": [
+      {"half_width": 8.5, "n": 0, "pred_high": 5.0, "pred_low": 0.0, "residual_q15": -8.5, "residual_q85": 8.5},
+      {"half_width": 8.5, "n": 0, "pred_high": 10.0, "pred_low": 5.0, "residual_q15": -8.5, "residual_q85": 8.5},
+      {"half_width": 8.5, "n": 0, "pred_high": 20.0, "pred_low": 10.0, "residual_q15": -8.5, "residual_q85": 8.5},
+      {"half_width": 10.5, "n": 0, "pred_high": 35.0, "pred_low": 20.0, "residual_q15": -10.5, "residual_q85": 10.5},
+      {"half_width": 10.5, "n": 0, "pred_high": 100.01, "pred_low": 35.0, "residual_q15": -10.5, "residual_q85": 10.5}
+    ]
+  }
+}

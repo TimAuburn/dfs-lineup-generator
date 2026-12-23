@@ -159,7 +159,8 @@ env.bak/
 venv.bak/
 
 # Project data / generated CSVs
-data/
+data/*
+!data/ownership_model.json
 *.csv
 !tests/mock_dk_salaries.csv
 !tests/golden/classic_cash_seed42.csv

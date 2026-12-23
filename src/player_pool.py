@@ -21,6 +21,7 @@ CHOICE_COLUMNS = (
 # The editor keeps them so a later whitelist cannot drop the pool contract.
 OPTIONAL_SCORING_COLUMNS = ("PPR", "Scoring", "ScoringNote")
 OPTIONAL_MATCH_COLUMNS = ("PreLock", "InjuryNote", "MatchStatus", "StarterFallback")
+OPTIONAL_OWNERSHIP_COLUMNS = ("OwnLow", "OwnHigh", "CptOwn", "ContestType")
 _POSITION_ORDER = ("QB", "RB", "WR", "TE", "FLEX", "DST", "K")
 _FLEX_POSITIONS = frozenset({"RB", "WR", "TE"})
 
@@ -536,9 +537,13 @@ def _editor_row(row: pd.Series, group: pd.DataFrame, *, showdown: bool) -> dict:
         "TeamAbbrev": row.get("TeamAbbrev"),
         "Salary": row.get("Salary"),
         "Ownership %": ownership,
+        "Own Low %": _fraction_to_percent(row.get("OwnLow")),
+        "Own High %": _fraction_to_percent(row.get("OwnHigh")),
         "Max Exp %": _fraction_to_percent(row.get("MaxExposure")),
         "Projection": projection,
     }
+    if showdown:
+        record["CPT Own %"] = _fraction_to_percent(row.get("CptOwn"))
     if showdown:
         record = {
             "Include": record["Include"],

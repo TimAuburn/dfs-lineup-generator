@@ -27,11 +27,22 @@ from src.contest_parser import (
 from src.database import (
     file_content_hash,
     get_chalk_and_cutline_summary,
+    get_ownership_accuracy_summary,
     get_recent_slates,
     import_standings,
+    persist_ownership_predictions_local_first,
     redact_secrets,
     save_salary_pool_if_new,
     search_player_performance,
+)
+from src.ownership_model import (
+    apply_predictions_to_pool,
+    contest_type_from_preset,
+    load_model,
+    ownership_prediction_fingerprint,
+    player_pool_export_frame,
+    predict_ownership,
+    prediction_rows_from_predictions,
 )
 from src.salary_history import (
     live_snapshot_fingerprint,
@@ -235,6 +246,11 @@ def _init_state() -> None:
         "capacity_notice": None,
         "salary_snapshot_fingerprint": None,
         "salary_snapshot_error": None,
+        "ownership_overrides": [],
+        "ownership_prediction_fingerprint": None,
+        "ownership_prediction_error": None,
+        "ownership_model_contest_type": None,
+        "ownership_applied_signature": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -1842,6 +1858,128 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
     optimizer.max_cumulative_ownership = overrides.get("max_cumulative_ownership")
 
 
+def _ownership_override_keys() -> set[tuple[str, str]]:
+    stored = st.session_state.get("ownership_overrides") or []
+    keys: set[tuple[str, str]] = set()
+    for item in stored:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            keys.add((str(item[0]), str(item[1])))
+    return keys
+
+
+def _apply_live_ownership_predictions(
+    pool: pd.DataFrame | None,
+    *,
+    slate_type: str,
+    contest_type: str,
+    vegas_lines: object,
+) -> pd.DataFrame | None:
+    """Fill Proj Own % for players the user has not overridden."""
+    if pool is None or pool.empty:
+        return pool
+    signature = str(st.session_state.get("pool_signature") or "")
+    if st.session_state.get("ownership_applied_signature") != signature:
+        st.session_state.ownership_overrides = []
+        st.session_state.ownership_applied_signature = signature
+    featured = pool.copy()
+    lines = vegas_lines if isinstance(vegas_lines, dict) else {}
+    if "Projection" not in featured.columns and "AvgPointsPerGame" in featured.columns:
+        featured["Projection"] = featured["AvgPointsPerGame"]
+    vegas_implied = []
+    vegas_total = []
+    for team in featured.get("TeamAbbrev", pd.Series([""] * len(featured))).astype(str):
+        info = lines.get(team) if isinstance(lines.get(team), dict) else lines.get(team.upper())
+        if isinstance(info, dict):
+            vegas_implied.append(info.get("itt"))
+            vegas_total.append(info.get("total"))
+        else:
+            vegas_implied.append(None)
+            vegas_total.append(None)
+    featured["vegas_team_implied"] = vegas_implied
+    featured["vegas_game_total"] = vegas_total
+    try:
+        predictions = predict_ownership(
+            featured,
+            slate_type=slate_type,
+            contest_type=contest_type,
+            model=load_model(),
+        )
+    except Exception as exc:  # noqa: BLE001 - the player pool still loads
+        st.session_state.ownership_prediction_error = redact_secrets(exc)
+        return pool
+    showdown = str(slate_type).strip().lower() == "showdown"
+    updated = apply_predictions_to_pool(
+        pool,
+        predictions,
+        showdown=showdown,
+        override_keys=_ownership_override_keys(),
+    )
+    st.session_state.ownership_model_contest_type = contest_type
+    st.session_state["_ownership_predictions_frame"] = predictions
+    return updated
+
+
+def _record_ownership_overrides(
+    edited: pd.DataFrame,
+    predictions: pd.DataFrame | None,
+    *,
+    showdown: bool,
+) -> None:
+    """Remember players whose Proj Own % no longer matches the model."""
+    if edited is None or edited.empty or predictions is None or predictions.empty:
+        return
+    lookup: dict[tuple[str, str], float] = {}
+    for _, row in predictions.iterrows():
+        if showdown and str(row.get("position") or "").upper() == "CPT":
+            continue
+        key = person_key(row.get("player_name"), row.get("team"), row.get("position"))
+        lookup[key] = float(row.get("predicted_own_pct") or 0.0)
+    overrides = _ownership_override_keys()
+    for _, edit in edited.iterrows():
+        key = person_key(edit.get("Name"), edit.get("TeamAbbrev"), edit.get("Position"))
+        predicted = lookup.get(key)
+        raw = edit.get("Ownership %")
+        if predicted is None:
+            continue
+        if raw is None or (isinstance(raw, float) and pd.isna(raw)) or pd.isna(pd.to_numeric(raw, errors="coerce")):
+            continue
+        if abs(round(float(raw), 1) - round(float(predicted), 1)) > 0.05:
+            overrides.add(key)
+    st.session_state.ownership_overrides = [list(item) for item in sorted(overrides)]
+
+
+def _save_live_ownership_predictions(
+    pool: pd.DataFrame | None,
+    slate_type: str,
+    contest_type: str,
+) -> None:
+    """Upsert pre-lock ownership predictions next to the live salary snapshot."""
+    if pool is None or pool.empty:
+        return
+    predictions = st.session_state.get("_ownership_predictions_frame")
+    if predictions is None or getattr(predictions, "empty", True):
+        return
+    try:
+        from src.salary_history import snapshot_rows_from_pool as _snapshot_rows
+
+        snap_rows = _snapshot_rows(pool, slate_type=slate_type, include_features=False)
+        slate_key = str(snap_rows[0]["slate_key"]) if snap_rows else ""
+        slate_date = str(snap_rows[0].get("slate_date") or "") if snap_rows else ""
+        rows = prediction_rows_from_predictions(
+            predictions,
+            slate_key=slate_key,
+            slate_date=slate_date,
+        )
+        fingerprint = ownership_prediction_fingerprint(rows)
+        if not fingerprint or st.session_state.get("ownership_prediction_fingerprint") == fingerprint:
+            return
+        _saved, postgres_error = persist_ownership_predictions_local_first(rows)
+        st.session_state.ownership_prediction_fingerprint = fingerprint
+        st.session_state.ownership_prediction_error = postgres_error
+    except Exception as exc:  # noqa: BLE001 - lineup building still continues
+        st.session_state.ownership_prediction_error = redact_secrets(exc)
+
+
 def _save_live_salary_snapshot(
     pool: pd.DataFrame | None,
     slate_type: str,
@@ -2036,6 +2174,44 @@ def render_archive_view() -> None:
         "is the mean actual points of players owned at 15% or more."
     )
     st.dataframe(get_chalk_and_cutline_summary(), width="stretch", hide_index=True)
+
+    st.subheader("Ownership prediction accuracy")
+    try:
+        accuracy = get_ownership_accuracy_summary()
+    except Exception as exc:  # noqa: BLE001 - archive view still loads
+        st.caption("Ownership accuracy could not be loaded: " + redact_secrets(exc))
+        accuracy = {"empty": True, "note": "No predicted slates have post-slate results yet."}
+    if accuracy.get("empty"):
+        st.caption(
+            str(accuracy.get("note") or "No predicted slates have post-slate results yet.")
+        )
+    else:
+        metric_mae, metric_rank, metric_slates = st.columns(3)
+        mae = accuracy.get("mae")
+        spearman = accuracy.get("spearman")
+        metric_mae.metric("Held-out MAE", "—" if mae is None else f"{float(mae):.2f}")
+        metric_rank.metric(
+            "Spearman rank correlation",
+            "—" if spearman is None else f"{float(spearman):.3f}",
+        )
+        metric_slates.metric(
+            "Matched slates / players",
+            f"{int(accuracy.get('matched_slates') or 0)} / {int(accuracy.get('matched_players') or 0)}",
+        )
+        breakdown = accuracy.get("by_contest_type") or {}
+        if breakdown:
+            rows = []
+            for contest, payload in breakdown.items():
+                rows.append(
+                    {
+                        "Contest Type": contest,
+                        "Matched slates": payload.get("matched_slates"),
+                        "Matched players": payload.get("matched_players"),
+                        "MAE": payload.get("mae"),
+                        "Spearman": payload.get("spearman"),
+                    }
+                )
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 _init_state()
@@ -2483,15 +2659,33 @@ with st.sidebar:
 if vegas_editor_needs_rerun:
     st.rerun()
 vegas_lines = reconciled["lines"]
+_slate_type_label = "Showdown" if contest_format is ContestFormat.SHOWDOWN else "Classic"
+_contest_type = contest_type_from_preset(preset)
+st.session_state.player_pool = _apply_live_ownership_predictions(
+    st.session_state.player_pool,
+    slate_type=_slate_type_label,
+    contest_type=_contest_type,
+    vegas_lines=vegas_lines,
+)
 _save_live_salary_snapshot(
     st.session_state.player_pool,
-    "Showdown" if contest_format is ContestFormat.SHOWDOWN else "Classic",
+    _slate_type_label,
     vegas_lines,
+)
+_save_live_ownership_predictions(
+    st.session_state.player_pool,
+    _slate_type_label,
+    _contest_type,
 )
 if st.session_state.get("salary_snapshot_error"):
     st.caption(
         "Salary snapshot was not fully saved: "
         + str(st.session_state.salary_snapshot_error)
+    )
+if st.session_state.get("ownership_prediction_error"):
+    st.caption(
+        "Ownership predictions were not fully saved: "
+        + str(st.session_state.ownership_prediction_error)
     )
 slate_teams: set[str] = set()
 if st.session_state.player_pool is not None and "TeamAbbrev" in st.session_state.player_pool.columns:
@@ -2647,6 +2841,10 @@ if view == "Player pool":
             st.session_state.sleeper_summary = sleeper_summary
             st.session_state.pool_signature = signature
             st.session_state.pool_source_name = str(getattr(uploaded, "name", "") or "DK salaries")
+            if pool_changed:
+                st.session_state.ownership_overrides = []
+                st.session_state.ownership_applied_signature = None
+                st.session_state.ownership_prediction_fingerprint = None
             st.session_state.error = None
             pool = parsed_pool
             # Sidebar reads the pool before this upload runs, so refresh once.
@@ -2776,6 +2974,19 @@ if view == "Player pool":
         apply_vegas=vegas_on,
         apply_weather=weather_on,
     )
+    shown = _apply_live_ownership_predictions(
+        shown,
+        slate_type="Showdown" if is_showdown else "Classic",
+        contest_type=contest_type_from_preset(preset),
+        vegas_lines=vegas_lines,
+    )
+    st.session_state.player_pool = _apply_live_ownership_predictions(
+        st.session_state.player_pool,
+        slate_type="Showdown" if is_showdown else "Classic",
+        contest_type=contest_type_from_preset(preset),
+        vegas_lines=vegas_lines,
+    )
+    pool = st.session_state.player_pool
     # The table and the game filter show the same players the optimizer receives
     # from an unchecked game: defenses stay, every other position is left out.
     # Include and Lock on the stored pool are not rewritten.
@@ -2926,8 +3137,24 @@ if view == "Player pool":
                 help=(
                     "Projected field ownership %. This is the share of contest lineups "
                     "expected to roster the player. The cumulative ownership cap uses "
-                    "these numbers. It is not your own lineup exposure."
+                    "these numbers. It is not your own lineup exposure. "
+                    "On Showdown this is the FLEX ownership projection."
                 ),
+            ),
+            "Own Low %": st.column_config.NumberColumn(
+                "Own Low %",
+                format="%.1f",
+                help="Lower calibrated ownership band for the active contest type.",
+            ),
+            "Own High %": st.column_config.NumberColumn(
+                "Own High %",
+                format="%.1f",
+                help="Upper calibrated ownership band for the active contest type.",
+            ),
+            "CPT Own %": st.column_config.NumberColumn(
+                "CPT Own %",
+                format="%.1f",
+                help="Showdown captain ownership projection. FLEX ownership stays in Proj Own %.",
             ),
             "Max Exp %": st.column_config.NumberColumn(
                 "Max Exp %",
@@ -3027,6 +3254,27 @@ if view == "Player pool":
         edited_players,
         visible_players,
         showdown=is_showdown,
+    )
+    _record_ownership_overrides(
+        edited_players,
+        st.session_state.get("_ownership_predictions_frame"),
+        showdown=is_showdown,
+    )
+    export_frame = player_pool_export_frame(
+        collapse_for_editor(st.session_state.player_pool, showdown=is_showdown),
+        contest_type=contest_type_from_preset(preset),
+    )
+    st.download_button(
+        "Download player pool CSV",
+        data=export_frame.to_csv(index=False).encode("utf-8"),
+        file_name=(
+            "showdown_player_pool.csv" if is_showdown else "classic_player_pool.csv"
+        ),
+        mime="text/csv",
+        help=(
+            "Includes Proj Own %, Own Low %, Own High %, and Contest Type for "
+            "Portfolio Studio and other downstream tools."
+        ),
     )
     st.stop()
 
