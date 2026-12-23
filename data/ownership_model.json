@@ -2,29 +2,94 @@
   "contest_types": {
     "cash": {
       "salary_sensitivity": 1.15,
-      "temperature": 0.62,
+      "temperature": 0.86,
       "upside_lift": 0.0,
       "value_sensitivity": 1.35
     },
+    "classic": {
+      "cash": {
+        "salary_sensitivity": 1.15,
+        "temperature": 0.86,
+        "upside_lift": 0.0,
+        "value_sensitivity": 1.35
+      },
+      "large_gpp": {
+        "salary_sensitivity": 0.7,
+        "temperature": 1.28,
+        "upside_lift": 0.38,
+        "value_sensitivity": 0.82
+      },
+      "mid_gpp": {
+        "salary_sensitivity": 1.0,
+        "temperature": 1.2,
+        "upside_lift": 0.12,
+        "value_sensitivity": 1.0
+      }
+    },
     "large_gpp": {
       "salary_sensitivity": 0.7,
-      "temperature": 1.48,
+      "temperature": 1.28,
       "upside_lift": 0.38,
       "value_sensitivity": 0.82
     },
     "mid_gpp": {
       "salary_sensitivity": 1.0,
-      "temperature": 1.0,
+      "temperature": 1.2,
       "upside_lift": 0.12,
       "value_sensitivity": 1.0
+    },
+    "showdown": {
+      "cash": {
+        "salary_sensitivity": 1.15,
+        "temperature": 0.86,
+        "upside_lift": 0.0,
+        "value_sensitivity": 1.35
+      },
+      "large_gpp": {
+        "salary_sensitivity": 0.7,
+        "temperature": 1.85,
+        "upside_lift": 0.38,
+        "value_sensitivity": 0.82
+      },
+      "mid_gpp": {
+        "salary_sensitivity": 1.0,
+        "temperature": 1.1,
+        "upside_lift": 0.12,
+        "value_sensitivity": 1.0
+      }
     }
   },
   "cv_metrics": {
-    "baseline_mae": null,
-    "baseline_spearman": null,
-    "folds": 0,
-    "held_out_mae": null,
-    "held_out_spearman": null
+    "baseline_mae": 3.2624900650846973,
+    "baseline_spearman": 0.5627747839194446,
+    "by_price_tier": {
+      "high": {
+        "baseline_mae": 5.326419543178103,
+        "mae": 5.2335575561914265,
+        "mean_actual": 5.830772713245434,
+        "mean_predicted": 5.773106688128695,
+        "n": 1876
+      },
+      "low": {
+        "baseline_mae": 3.219872417732912,
+        "mae": 1.1794745902050767,
+        "mean_actual": 0.2801294740434345,
+        "mean_predicted": 1.2013495873006705,
+        "n": 2536
+      },
+      "mid": {
+        "baseline_mae": 1.905657567889635,
+        "mae": 1.309648036066369,
+        "mean_actual": 1.3595484054434719,
+        "mean_predicted": 1.0537236119956988,
+        "n": 2774
+      }
+    },
+    "folds": 8,
+    "held_out_mae": 2.2880970203483573,
+    "held_out_spearman": 0.6487585812694368,
+    "n_dates": 8,
+    "n_rows": 7186
   },
   "feature_names": [
     "salary",
@@ -55,26 +120,26 @@
     "classic": {
       "bias": 0.0,
       "weights": {
-        "avg_fppg": 0.42,
+        "avg_fppg": 0.2921067758356594,
         "has_proj": 0.0,
         "has_vegas": 0.0,
         "is_cpt": 0.0,
-        "is_dst": 0.0,
-        "is_qb": 0.0,
-        "is_rb": 0.05,
-        "is_te": -0.04,
-        "is_wr": 0.08,
-        "n_games": -0.04,
-        "n_players": -0.01,
-        "pos_salary_rank": -0.35,
-        "pos_salary_z": 0.28,
-        "pos_value_rank": -0.4,
-        "pos_value_z": 0.3,
+        "is_dst": -7.414444295106163e-10,
+        "is_qb": 7.136931066972443e-10,
+        "is_rb": 0.050000001094635996,
+        "is_te": -0.04000000084257849,
+        "is_wr": 0.07999999893214686,
+        "n_games": -0.04000000002678358,
+        "n_players": -0.010000000546131755,
+        "pos_salary_rank": -0.2796702988829891,
+        "pos_salary_z": 0.07082505258425605,
+        "pos_value_rank": -0.08055835504291621,
+        "pos_value_z": 0.10389304300394513,
         "proj_fpts": 0.38,
-        "salary": 0.18,
-        "salary_pctile": 0.55,
-        "salary_z": 0.22,
-        "value": 0.7,
+        "salary": -0.026006793572506293,
+        "salary_pctile": 0.5380833219930778,
+        "salary_z": 0.053182069783128214,
+        "value": 0.5321808234736384,
         "vegas_game_total": 0.04,
         "vegas_team_implied": 0.12
       }
@@ -82,26 +147,26 @@
     "showdown_cpt": {
       "bias": 0.0,
       "weights": {
-        "avg_fppg": 0.5,
+        "avg_fppg": 0.40792072052219014,
         "has_proj": 0.0,
         "has_vegas": 0.0,
-        "is_cpt": 0.0,
+        "is_cpt": 5.377669037146296e-10,
         "is_dst": 0.0,
         "is_qb": 0.0,
         "is_rb": 0.05,
         "is_te": -0.04,
         "is_wr": 0.08,
-        "n_games": -0.04,
-        "n_players": -0.01,
-        "pos_salary_rank": -0.35,
-        "pos_salary_z": 0.28,
-        "pos_value_rank": -0.4,
-        "pos_value_z": 0.3,
+        "n_games": -0.04000000107789725,
+        "n_players": -0.010000000930846768,
+        "pos_salary_rank": -0.41006384856002237,
+        "pos_salary_z": 0.2778814947398846,
+        "pos_value_rank": -0.3131088806389353,
+        "pos_value_z": 0.13483769506698823,
         "proj_fpts": 0.38,
-        "salary": 0.1,
-        "salary_pctile": 0.55,
-        "salary_z": 0.22,
-        "value": 0.85,
+        "salary": 0.07263718255490005,
+        "salary_pctile": 0.5612331101230691,
+        "salary_z": 0.21753065998024695,
+        "value": 0.07870210602142357,
         "vegas_game_total": 0.04,
         "vegas_team_implied": 0.12
       }
@@ -109,7 +174,7 @@
     "showdown_flex": {
       "bias": 0.0,
       "weights": {
-        "avg_fppg": 0.42,
+        "avg_fppg": 0.33520188501680753,
         "has_proj": 0.0,
         "has_vegas": 0.0,
         "is_cpt": 0.0,
@@ -118,70 +183,140 @@
         "is_rb": 0.05,
         "is_te": -0.04,
         "is_wr": 0.08,
-        "n_games": -0.04,
-        "n_players": -0.01,
-        "pos_salary_rank": -0.28,
-        "pos_salary_z": 0.28,
-        "pos_value_rank": -0.4,
-        "pos_value_z": 0.3,
+        "n_games": -0.03999999905564367,
+        "n_players": -0.009999999762182236,
+        "pos_salary_rank": -0.30098715015261446,
+        "pos_salary_z": 0.22306461512052045,
+        "pos_value_rank": -0.37144350216837585,
+        "pos_value_z": 0.17615102736518515,
         "proj_fpts": 0.38,
-        "salary": 0.14,
-        "salary_pctile": 0.55,
-        "salary_z": 0.22,
-        "value": 0.62,
+        "salary": -0.05249029445601056,
+        "salary_pctile": 0.5586557017093609,
+        "salary_z": 0.1761075772651398,
+        "value": -0.020816143134787975,
         "vegas_game_total": 0.04,
         "vegas_team_implied": 0.12
       }
     }
   },
+  "regularization": {
+    "classic_cash": {
+      "classic_cash_samples": 562,
+      "method": "blend_showdown_cash_shift_and_classic_cash",
+      "note": "Classic Cash is regularized toward the Showdown Cash-to-GPP temperature shift when Classic Cash contests are scarce.",
+      "showdown_cash_samples": 550,
+      "showdown_gpp_samples": 886
+    }
+  },
+  "sample_sizes": {
+    "classic": {
+      "cash": 562,
+      "large_gpp": 2313,
+      "mid_gpp": 2875,
+      "players": 5750,
+      "slates": 5
+    },
+    "showdown": {
+      "cash": 550,
+      "large_gpp": 440,
+      "mid_gpp": 446,
+      "players": 1436,
+      "slates": 6
+    }
+  },
+  "schema_version": 1,
   "score_fit": {
     "method": "softmax_kl_ridge",
     "note": "Score weights are fit by within-slot softmax cross-entropy with L2 shrinkage toward the default log-odds prior.",
     "ridge": 1.0,
     "space": "log_odds"
   },
-  "regularization": {
-    "classic_cash": {
-      "classic_cash_samples": 0,
-      "method": "blend_showdown_cash_shift_and_classic_cash",
-      "note": "Default artifact; refit on the local archive to replace these counts.",
-      "showdown_cash_samples": 0,
-      "showdown_gpp_samples": 0
-    }
-  },
-  "sample_sizes": {
-    "classic": {
-      "cash": 0,
-      "large_gpp": 0,
-      "mid_gpp": 0,
-      "players": 0,
-      "slates": 0
-    },
-    "showdown": {
-      "cash": 0,
-      "large_gpp": 0,
-      "mid_gpp": 0,
-      "players": 0,
-      "slates": 0
-    }
-  },
-  "schema_version": 1,
-  "source": "default",
-  "trained_at": "2026-12-23T00:00:00Z",
+  "source": "archive",
+  "trained_at": "2026-12-23T17:58:03Z",
   "uncertainty": {
     "Classic": [
-      {"half_width": 7.5, "n": 0, "pred_high": 5.0, "pred_low": 0.0, "residual_q15": -7.5, "residual_q85": 7.5},
-      {"half_width": 7.5, "n": 0, "pred_high": 10.0, "pred_low": 5.0, "residual_q15": -7.5, "residual_q85": 7.5},
-      {"half_width": 7.5, "n": 0, "pred_high": 20.0, "pred_low": 10.0, "residual_q15": -7.5, "residual_q85": 7.5},
-      {"half_width": 9.5, "n": 0, "pred_high": 35.0, "pred_low": 20.0, "residual_q15": -9.5, "residual_q85": 9.5},
-      {"half_width": 9.5, "n": 0, "pred_high": 100.01, "pred_low": 35.0, "residual_q15": -9.5, "residual_q85": 9.5}
+      {
+        "half_width": 1.0,
+        "n": 5248,
+        "pred_high": 5.0,
+        "pred_low": 0.0,
+        "residual_q15": -0.8879618979733969,
+        "residual_q85": -4.6815231087486005e-06
+      },
+      {
+        "half_width": 6.308297363780631,
+        "n": 351,
+        "pred_high": 10.0,
+        "pred_low": 5.0,
+        "residual_q15": -6.308297363780631,
+        "residual_q85": 5.896426274082268
+      },
+      {
+        "half_width": 11.972588194198003,
+        "n": 122,
+        "pred_high": 20.0,
+        "pred_low": 10.0,
+        "residual_q15": -11.972588194198003,
+        "residual_q85": 5.31946415834571
+      },
+      {
+        "half_width": 15.767560026720693,
+        "n": 18,
+        "pred_high": 35.0,
+        "pred_low": 20.0,
+        "residual_q15": -15.767560026720693,
+        "residual_q85": -3.6685733671182224
+      },
+      {
+        "half_width": 61.20720633190051,
+        "n": 11,
+        "pred_high": 100.01,
+        "pred_low": 35.0,
+        "residual_q15": -61.20720633190051,
+        "residual_q85": -38.46747121720752
+      }
     ],
     "Showdown": [
-      {"half_width": 8.5, "n": 0, "pred_high": 5.0, "pred_low": 0.0, "residual_q15": -8.5, "residual_q85": 8.5},
-      {"half_width": 8.5, "n": 0, "pred_high": 10.0, "pred_low": 5.0, "residual_q15": -8.5, "residual_q85": 8.5},
-      {"half_width": 8.5, "n": 0, "pred_high": 20.0, "pred_low": 10.0, "residual_q15": -8.5, "residual_q85": 8.5},
-      {"half_width": 10.5, "n": 0, "pred_high": 35.0, "pred_low": 20.0, "residual_q15": -10.5, "residual_q85": 10.5},
-      {"half_width": 10.5, "n": 0, "pred_high": 100.01, "pred_low": 35.0, "residual_q15": -10.5, "residual_q85": 10.5}
+      {
+        "half_width": 1.7496865972072673,
+        "n": 1087,
+        "pred_high": 5.0,
+        "pred_low": 0.0,
+        "residual_q15": -1.7496865972072673,
+        "residual_q85": 0.1323302627030282
+      },
+      {
+        "half_width": 21.621155705160163,
+        "n": 168,
+        "pred_high": 10.0,
+        "pred_low": 5.0,
+        "residual_q15": -6.265478208097054,
+        "residual_q85": 21.621155705160163
+      },
+      {
+        "half_width": 23.521905531133815,
+        "n": 103,
+        "pred_high": 20.0,
+        "pred_low": 10.0,
+        "residual_q15": -13.527367681561941,
+        "residual_q85": 23.521905531133815
+      },
+      {
+        "half_width": 29.181193068224015,
+        "n": 30,
+        "pred_high": 35.0,
+        "pred_low": 20.0,
+        "residual_q15": -22.599829761036275,
+        "residual_q85": 29.181193068224015
+      },
+      {
+        "half_width": 99.92942685044326,
+        "n": 48,
+        "pred_high": 100.01,
+        "pred_low": 35.0,
+        "residual_q15": -99.92942685044326,
+        "residual_q85": 1.1234240547927863
+      }
     ]
   }
 }
