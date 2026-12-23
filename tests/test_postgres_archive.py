@@ -167,6 +167,89 @@ def test_mock_postgres_creates_schema_and_uses_percent_placeholders(monkeypatch)
     assert "mock-pass" not in sql
 
 
+def _mock_postgres(monkeypatch) -> _FakeConnection:
+    fake = _FakeConnection()
+
+    def fake_connect(url, row_factory=None):
+        fake.seen_url = url
+        fake.row_factory = row_factory
+        return fake
+
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgres://mock_user:mock-pass@ep-demo.neon.tech/dfs",
+    )
+    monkeypatch.setattr(
+        "src.database.resolve_database_url",
+        lambda: "postgresql://mock_user:mock-pass@ep-demo.neon.tech/dfs?sslmode=require",
+    )
+    monkeypatch.setattr("psycopg.connect", fake_connect)
+    return fake
+
+
+def _standings_inserts(conn: _FakeConnection) -> list[str]:
+    return [
+        sql
+        for sql, _params in conn.statements
+        if "insert into contest_standings" in " ".join(sql.lower().split())
+    ]
+
+
+def test_mock_postgres_save_contest_skips_standings_by_default(monkeypatch):
+    fake = _mock_postgres(monkeypatch)
+    save_contest(SLATE, PLAYERS, STANDINGS)
+    sql = _joined_sql(fake).lower()
+    assert "insert into slates" in sql
+    assert "insert into player_performance" in sql
+    assert _standings_inserts(fake) == []
+    assert "mock-pass" not in sql
+
+
+def test_mock_postgres_save_contest_writes_standings_when_opted_in(monkeypatch):
+    fake = _mock_postgres(monkeypatch)
+    save_contest(SLATE, PLAYERS, STANDINGS, include_standings=True)
+    assert _standings_inserts(fake)
+    params = [
+        item
+        for sql, item in fake.statements
+        if "insert into contest_standings" in " ".join(sql.lower().split())
+    ]
+    assert params
+    assert params[0][0][0] == "pg-1"
+
+
+def test_mock_postgres_import_standings_skips_raw_rows_by_default(monkeypatch):
+    fake = _mock_postgres(monkeypatch)
+    result = import_standings(
+        SLATE,
+        PLAYERS,
+        STANDINGS,
+        "abc123",
+        source_contest_id="197055070",
+        imported_at="2026-11-10T17:00:00Z",
+    )
+    assert result.status == "imported"
+    sql = _joined_sql(fake).lower()
+    assert "insert into slates" in sql
+    assert "insert into player_performance" in sql
+    assert _standings_inserts(fake) == []
+
+
+def test_mock_postgres_import_standings_writes_rows_when_opted_in(monkeypatch):
+    fake = _mock_postgres(monkeypatch)
+    result = import_standings(
+        SLATE,
+        PLAYERS,
+        STANDINGS,
+        "abc123",
+        source_contest_id="197055070",
+        imported_at="2026-11-10T17:00:00Z",
+        include_standings=True,
+    )
+    assert result.status == "imported"
+    assert _standings_inserts(fake)
+
+
 def _live_postgres_available() -> bool:
     try:
         import psycopg
@@ -240,6 +323,32 @@ def test_live_postgres_schema_upserts_and_public_queries(postgres_url):
     recent = get_recent_slates()
     assert list(recent["Contest ID"]) == ["pg-1"]
     assert float(recent.loc[0, "Top Score"]) == 200.0
+    assert float(recent.loc[0, "Cash Cutline"]) == 150.0
+    conn = connect()
+    try:
+        default_standings = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = ?",
+            ("pg-1",),
+        ).fetchone()["n"]
+        player_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM player_performance WHERE contest_id = ?",
+            ("pg-1",),
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert default_standings == 0
+    assert player_count == 2
+
+    save_contest(SLATE, PLAYERS, STANDINGS, include_standings=True)
+    conn = connect()
+    try:
+        opted_in = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = ?",
+            ("pg-1",),
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert opted_in == 1
 
     found = search_player_performance(player_name="josh")
     assert list(found["Player"]) == ["Josh Allen"]
@@ -313,6 +422,50 @@ def test_live_postgres_schema_upserts_and_public_queries(postgres_url):
     )
     assert first.status == "imported"
     assert second.status == "duplicate"
+    conn = connect()
+    try:
+        imported_standings = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = ?",
+            ("197055070",),
+        ).fetchone()["n"]
+        imported_slate = conn.execute(
+            """
+            SELECT total_entries, cash_cutline, first_place_score
+            FROM slates WHERE contest_id = ?
+            """,
+            ("197055070",),
+        ).fetchone()
+        imported_players = conn.execute(
+            "SELECT COUNT(*) AS n FROM player_performance WHERE contest_id = ?",
+            ("197055070",),
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert imported_standings == 0
+    assert int(imported_slate["total_entries"]) == 4
+    assert float(imported_slate["cash_cutline"]) == 150.0
+    assert float(imported_slate["first_place_score"]) == 180.0
+    assert imported_players == 2
+
+    opted = import_standings(
+        {**SLATE, "contest_id": "pg-standings"},
+        PLAYERS,
+        STANDINGS,
+        "def456",
+        source_contest_id="pg-standings",
+        imported_at="2026-11-10T19:00:00Z",
+        include_standings=True,
+    )
+    assert opted.status == "imported"
+    conn = connect()
+    try:
+        opted_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = ?",
+            ("pg-standings",),
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert opted_count == 1
 
     upsert_archive_rows(
         "player_performance",
