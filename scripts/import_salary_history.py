@@ -48,9 +48,12 @@ def import_salary_history(
     rows_upserted = 0
     dates: list[str] = []
     seen_keys: set[str] = set()
+    print(f"Scanning {len(files)} salary files...", flush=True)
 
     for path in files:
         scanned += 1
+        if scanned == 1 or scanned == len(files) or scanned % 10 == 0:
+            print(f"Importing salary file {scanned}/{len(files)}: {path.name}", flush=True)
         try:
             pool = parse_dk_csv(path)
             rows = snapshot_rows_from_pool(
@@ -67,17 +70,18 @@ def import_salary_history(
             KeyError,
         ) as exc:
             invalid += 1
-            print(f"Skipping invalid salary file {path.name}: {exc}", file=sys.stderr)
+            print(f"Skipping invalid salary file {path.name}: {exc}", file=sys.stderr, flush=True)
             continue
         except Exception as exc:  # noqa: BLE001 - one bad CSV must not stop the batch
             invalid += 1
-            print(f"Skipping invalid salary file {path.name}: {exc}", file=sys.stderr)
+            print(f"Skipping invalid salary file {path.name}: {exc}", file=sys.stderr, flush=True)
             continue
         if not rows:
             invalid += 1
             print(
                 f"Skipping invalid salary file {path.name}: player pool is empty.",
                 file=sys.stderr,
+                flush=True,
             )
             continue
         slate_key = str(rows[0]["slate_key"])
@@ -90,6 +94,7 @@ def import_salary_history(
             print(
                 "Postgres write failed; local SQLite copy was kept. " + postgres_error,
                 file=sys.stderr,
+                flush=True,
             )
         seen_keys.add(slate_key)
         imported += 1
@@ -114,13 +119,13 @@ def import_salary_history(
 
 
 def _print_summary(summary: dict[str, object]) -> None:
-    print(f"Files scanned: {summary['files_scanned']}")
-    print(f"Files imported: {summary['files_imported']}")
-    print(f"Duplicates skipped: {summary['duplicates_skipped']}")
+    print(f"Files scanned: {summary['files_scanned']}", flush=True)
+    print(f"Files imported: {summary['files_imported']}", flush=True)
+    print(f"Duplicates skipped: {summary['duplicates_skipped']}", flush=True)
     if int(summary["invalid_skipped"] or 0):
-        print(f"Invalid files skipped: {summary['invalid_skipped']}")
-    print(f"Player-salary rows upserted: {summary['rows_upserted']}")
-    print(f"Date range covered: {summary['date_range']}")
+        print(f"Invalid files skipped: {summary['invalid_skipped']}", flush=True)
+    print(f"Player-salary rows upserted: {summary['rows_upserted']}", flush=True)
+    print(f"Date range covered: {summary['date_range']}", flush=True)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -143,7 +148,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     folder = Path(args.folder).expanduser()
     if not folder.is_dir():
-        print(f"Salary folder not found: {folder}", file=sys.stderr)
+        print(f"Salary folder not found: {folder}", file=sys.stderr, flush=True)
         return 1
     import_salary_history(folder, args.pattern, Path(args.sqlite_path))
     return 0

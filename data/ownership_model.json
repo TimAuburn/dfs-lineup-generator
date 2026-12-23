@@ -50,7 +50,7 @@
     "vegas_game_total",
     "has_vegas"
   ],
-  "model_version": "1.0.0",
+  "model_version": "1.1.0",
   "models": {
     "classic": {
       "bias": 0.0,
@@ -133,6 +133,12 @@
         "vegas_team_implied": 0.12
       }
     }
+  },
+  "score_fit": {
+    "method": "softmax_kl_ridge",
+    "note": "Score weights are fit by within-slot softmax cross-entropy with L2 shrinkage toward the default log-odds prior.",
+    "ridge": 1.0,
+    "space": "log_odds"
   },
   "regularization": {
     "classic_cash": {
