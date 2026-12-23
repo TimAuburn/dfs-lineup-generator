@@ -31,6 +31,7 @@ _TABLE_ORDER = (
     "monitored_contests",
     "player_performance",
     "contest_standings",
+    "salary_snapshots",
 )
 
 

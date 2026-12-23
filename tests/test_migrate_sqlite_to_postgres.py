@@ -124,6 +124,7 @@ def test_migration_upserts_all_tables_and_is_idempotent(tmp_path, monkeypatch, c
         conn.execute("DROP TABLE IF EXISTS contest_standings")
         conn.execute("DROP TABLE IF EXISTS player_performance")
         conn.execute("DROP TABLE IF EXISTS monitored_contests")
+        conn.execute("DROP TABLE IF EXISTS salary_snapshots")
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
 
@@ -151,6 +152,7 @@ def test_migration_upserts_all_tables_and_is_idempotent(tmp_path, monkeypatch, c
         conn.execute("DROP TABLE IF EXISTS contest_standings")
         conn.execute("DROP TABLE IF EXISTS player_performance")
         conn.execute("DROP TABLE IF EXISTS monitored_contests")
+        conn.execute("DROP TABLE IF EXISTS salary_snapshots")
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
     assert counts == {

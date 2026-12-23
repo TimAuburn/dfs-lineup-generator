@@ -92,7 +92,7 @@ def test_each_showdown_game_keeps_the_five_and_fifty_dollar_double_up():
             _contest(id=7, n="NFL Showdown $50 Double Up (PHI @ WAS)", a=50, po=500, dg=1),
             _contest(id=20, n="NFL Showdown $5 Double Up (CHI @ SEA)", a=5, po=400, dg=2),
             _contest(id=21, n="NFL Showdown $50 Double Up (CHI @ SEA)", a=50, po=400, dg=2),
-            _contest(id=30, n="NFL $5 Double Up", a=5, po=12000, dg=1, gameType="Classic"),
+            _contest(id=30, n="NFL $5 Double Up", a=5, po=12000, dg=3, gameType="Classic"),
             _contest(
                 id=31,
                 n="NFL Showdown $5 Double Up",
@@ -104,11 +104,52 @@ def test_each_showdown_game_keeps_the_five_and_fifty_dollar_double_up():
         ],
     }
     chosen = {row["contest_id"]: row for row in sync.select_contests(payload)}
-    assert set(chosen) == {"3", "8", "20", "21"}
+    assert set(chosen) == {"3", "8", "20", "21", "30"}
     assert chosen["3"]["entry_fee"] == 5
     assert chosen["8"]["entry_fee"] == 50
     assert chosen["3"]["slate_name"].endswith("(PHI @ WAS)")
     assert chosen["20"]["slate_name"].endswith("(CHI @ SEA)")
+    assert chosen["30"]["slate_name"] == "NFL $5 Double Up"
+
+
+def test_classic_cash_double_ups_and_fifty_fifties_are_kept():
+    groups = [
+        _group(10, "", "2026-11-01T18:00:00.0000000Z"),
+        _group(11, "", "2026-11-02T18:00:00.0000000Z"),
+    ]
+    payload = {
+        "DraftGroups": groups,
+        "Contests": [
+            _contest(id=40, n="NFL $5 Double Up", a=5, po=8000, dg=10, gameType="Classic"),
+            _contest(id=41, n="NFL $5 Double Up", a=5, po=9000, dg=10, gameType="Classic"),
+            _contest(id=42, n="NFL $50 Double Up", a=50, po=4000, dg=10, gameType="Classic"),
+            _contest(id=43, n="NFL $3 50/50", a=3, po=2000, dg=10, gameType="Classic"),
+            _contest(id=44, n="NFL $1 Double Up", a=1, po=1500, dg=11, gameType="Classic"),
+            _contest(
+                id=45,
+                n="NFL $5 Double Up Satellite",
+                a=5,
+                po=500,
+                dg=10,
+                gameType="Classic",
+            ),
+            _contest(id=46, n="NFL $700K Field General", a=20, po=700000, dg=10, gameType="Classic"),
+            _contest(
+                id=47,
+                n="NFL Showdown $5 Double Up (PHI @ WAS)",
+                a=5,
+                po=3000,
+                dg=1,
+                gameType="Showdown Captain Mode",
+            ),
+        ],
+    }
+    payload["DraftGroups"].append(_group(1, " (PHI @ WAS)"))
+    chosen = {row["contest_id"]: row for row in sync.select_contests(payload)}
+    assert set(chosen) == {"41", "42", "43", "44", "47"}
+    assert chosen["41"]["prize_pool"] == 9000
+    assert chosen["43"]["entry_fee"] == 3
+    assert chosen["47"]["slate_name"].endswith("(PHI @ WAS)")
 
 
 def test_resave_replaces_the_same_contest(tmp_path):

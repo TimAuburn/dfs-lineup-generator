@@ -76,6 +76,31 @@ CREATE TABLE IF NOT EXISTS monitored_contests (
     prize_pool REAL,
     draft_group_id TEXT
 );
+
+CREATE TABLE IF NOT EXISTS salary_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slate_key TEXT NOT NULL,
+    slate_type TEXT NOT NULL,
+    slate_date TEXT,
+    source_name TEXT,
+    player_name TEXT NOT NULL,
+    position TEXT NOT NULL,
+    team TEXT NOT NULL,
+    salary INTEGER NOT NULL,
+    avg_fppg REAL,
+    game_info TEXT,
+    proj_fpts REAL,
+    vegas_game_total REAL,
+    vegas_team_implied REAL,
+    vegas_spread REAL,
+    imported_at TEXT NOT NULL,
+    UNIQUE (slate_key, player_name, team, position)
+);
+"""
+
+_SALARY_SNAPSHOT_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_salary_snapshots_date_type
+ON salary_snapshots (slate_date, slate_type)
 """
 
 _PG_SCHEMA = """
@@ -123,6 +148,26 @@ CREATE TABLE IF NOT EXISTS monitored_contests (
     entry_fee DOUBLE PRECISION,
     prize_pool DOUBLE PRECISION,
     draft_group_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS salary_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    slate_key TEXT NOT NULL,
+    slate_type TEXT NOT NULL,
+    slate_date TEXT,
+    source_name TEXT,
+    player_name TEXT NOT NULL,
+    position TEXT NOT NULL,
+    team TEXT NOT NULL,
+    salary INTEGER NOT NULL,
+    avg_fppg DOUBLE PRECISION,
+    game_info TEXT,
+    proj_fpts DOUBLE PRECISION,
+    vegas_game_total DOUBLE PRECISION,
+    vegas_team_implied DOUBLE PRECISION,
+    vegas_spread DOUBLE PRECISION,
+    imported_at TEXT NOT NULL,
+    UNIQUE (slate_key, player_name, team, position)
 );
 """
 
@@ -302,6 +347,7 @@ def _connect_sqlite(path: Optional[str | Path] = None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(_SCHEMA)
+    conn.execute(_SALARY_SNAPSHOT_INDEX_SQL)
     _migrate_player_identity(conn)
     _migrate_slate_archive(conn)
     return conn
@@ -348,6 +394,7 @@ def _ensure_postgres_schema(conn: Any) -> None:
         if sql:
             conn.execute(sql)
     conn.execute(_PG_HASH_INDEX_SQL)
+    conn.execute(_SALARY_SNAPSHOT_INDEX_SQL)
     conn.commit()
 
 
@@ -570,6 +617,133 @@ def _salary_players(pool: pd.DataFrame, slate_type: str) -> list[dict[str, Any]]
             }
         )
     return rows
+
+
+_SALARY_SNAPSHOT_UPSERT_SQL = """
+INSERT INTO salary_snapshots (
+    slate_key, slate_type, slate_date, source_name, player_name, position,
+    team, salary, avg_fppg, game_info, proj_fpts, vegas_game_total,
+    vegas_team_implied, vegas_spread, imported_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (slate_key, player_name, team, position) DO UPDATE SET
+    slate_type = excluded.slate_type,
+    slate_date = excluded.slate_date,
+    source_name = excluded.source_name,
+    salary = excluded.salary,
+    avg_fppg = excluded.avg_fppg,
+    game_info = excluded.game_info,
+    proj_fpts = COALESCE(excluded.proj_fpts, salary_snapshots.proj_fpts),
+    vegas_game_total = COALESCE(excluded.vegas_game_total, salary_snapshots.vegas_game_total),
+    vegas_team_implied = COALESCE(excluded.vegas_team_implied, salary_snapshots.vegas_team_implied),
+    vegas_spread = COALESCE(excluded.vegas_spread, salary_snapshots.vegas_spread),
+    imported_at = excluded.imported_at
+"""
+
+
+def salary_snapshot_exists(
+    slate_key: str,
+    db_path: Optional[str | Path] = None,
+) -> bool:
+    """True when this slate key already has salary snapshot rows."""
+    key = str(slate_key or "").strip()
+    if not key:
+        return False
+
+    def _check(conn: Any) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM salary_snapshots WHERE slate_key = ? LIMIT 1",
+            (key,),
+        ).fetchone()
+        return row is not None
+
+    return _with_connection(db_path, _check)
+
+
+def save_salary_snapshot(
+    rows: Sequence[Mapping[str, Any]],
+    db_path: Optional[str | Path] = None,
+) -> int:
+    """Upsert salary snapshot rows for one or more slates.
+
+    A later raw CSV import of the same ``slate_key`` keeps existing non-null
+    ``proj_fpts`` and Vegas values through ``COALESCE``.
+    """
+    payload = [_salary_snapshot_tuple(row) for row in rows]
+    if not payload:
+        return 0
+
+    def _save(conn: Any) -> int:
+        with conn:
+            conn.executemany(_SALARY_SNAPSHOT_UPSERT_SQL, payload)
+        return len(payload)
+
+    return _with_connection(db_path, _save)
+
+
+def get_salary_snapshots(
+    slate_key: Optional[str] = None,
+    slate_date: Optional[str] = None,
+    slate_type: Optional[str] = None,
+    db_path: Optional[str | Path] = None,
+) -> pd.DataFrame:
+    """Salary snapshot rows, optionally filtered by slate key, date, or type."""
+    key = str(slate_key or "").strip()
+    date = str(slate_date or "").strip()
+    kind = str(slate_type or "").strip()
+    query = """
+        SELECT
+            slate_key, slate_type, slate_date, source_name, player_name,
+            position, team, salary, avg_fppg, game_info, proj_fpts,
+            vegas_game_total, vegas_team_implied, vegas_spread, imported_at
+        FROM salary_snapshots
+        WHERE (? = '' OR slate_key = ?)
+          AND (? = '' OR slate_date = ?)
+          AND (? = '' OR slate_type = ?)
+        ORDER BY slate_date, slate_type, player_name, team, position
+    """
+    return _read_frame(query, (key, key, date, date, kind, kind), db_path)
+
+
+def _salary_snapshot_tuple(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    slate_key = str(row.get("slate_key") or "").strip()
+    player_name = str(row.get("player_name") or "").strip()
+    position = str(row.get("position") or "").strip()
+    team = str(row.get("team") or "").strip().upper()
+    if not slate_key or not player_name or not position or not team:
+        raise ValueError("salary snapshot rows need slate_key, player_name, team, and position")
+    salary = row.get("salary")
+    if salary is None or (isinstance(salary, float) and pd.isna(salary)):
+        raise ValueError("salary snapshot rows need a salary")
+    imported_at = _import_timestamp(str(row.get("imported_at") or ""))
+    return (
+        slate_key,
+        str(row.get("slate_type") or "").strip() or "Classic",
+        _blank_to_none(row.get("slate_date")),
+        _blank_to_none(row.get("source_name")),
+        player_name,
+        position,
+        team,
+        int(salary),
+        _optional_float(row.get("avg_fppg")),
+        _blank_to_none(row.get("game_info")),
+        _optional_float(row.get("proj_fpts")),
+        _optional_float(row.get("vegas_game_total")),
+        _optional_float(row.get("vegas_team_implied")),
+        _optional_float(row.get("vegas_spread")),
+        imported_at,
+    )
+
+
+def _optional_float(value: object) -> Optional[float]:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(number):
+        return None
+    return number
 
 
 def _earliest_game_date(pool: pd.DataFrame) -> str:
@@ -966,6 +1140,7 @@ ARCHIVE_TABLES = (
     "monitored_contests",
     "player_performance",
     "contest_standings",
+    "salary_snapshots",
 )
 
 
@@ -973,8 +1148,7 @@ def read_sqlite_table(db_path: str | Path, table: str) -> list[dict[str, Any]]:
     """Return every row of one archive table from a SQLite file."""
     if table not in ARCHIVE_TABLES:
         raise ValueError(f"unknown archive table: {table}")
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = connect(db_path)
     try:
         rows = conn.execute(f"SELECT * FROM {table}").fetchall()
         return [dict(row) for row in rows]
@@ -1081,6 +1255,11 @@ def upsert_archive_rows(
                         )
                         for row in rows
                     ],
+                )
+            elif table == "salary_snapshots":
+                conn.executemany(
+                    _SALARY_SNAPSHOT_UPSERT_SQL,
+                    [_salary_snapshot_tuple(row) for row in rows],
                 )
             else:
                 conn.executemany(
