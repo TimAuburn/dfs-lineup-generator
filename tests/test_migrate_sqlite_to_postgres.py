@@ -110,15 +110,67 @@ def _live_postgres_available() -> bool:
         return False
 
 
-@pytest.mark.skipif(not _live_postgres_available(), reason="local Postgres is not available")
-def test_migration_upserts_all_tables_and_is_idempotent(tmp_path, monkeypatch, capsys):
-    import psycopg
-
+def test_default_migration_skips_contest_standings(tmp_path, monkeypatch, capsys):
     db_path = tmp_path / "dfs_tracker.db"
     _seed_sqlite(db_path)
-    monkeypatch.setenv("DATABASE_URL", _LIVE_URL)
-    monkeypatch.setattr(migrate_mod, "resolve_database_url", lambda: _LIVE_URL)
-    monkeypatch.setattr("src.database.resolve_database_url", lambda: _LIVE_URL)
+    monkeypatch.setattr(
+        migrate_mod,
+        "resolve_database_url",
+        lambda: "postgresql://u:p@localhost/dfs",
+    )
+    written = []
+
+    def fake_upsert(table, rows):
+        written.append((table, len(rows)))
+        return len(rows)
+
+    monkeypatch.setattr(migrate_mod, "upsert_archive_rows", fake_upsert)
+    assert migrate_mod.migrate(db_path) == 0
+    assert written == [
+        ("slates", 1),
+        ("monitored_contests", 1),
+        ("player_performance", 1),
+        ("salary_snapshots", 0),
+    ]
+    out = capsys.readouterr().out
+    assert "slates: read 1, upserted 1" in out
+    assert "monitored_contests: read 1, upserted 1" in out
+    assert "player_performance: read 1, upserted 1" in out
+    assert "salary_snapshots: read 0, upserted 0" in out
+    assert "contest_standings: skipped by default, read 1, upserted 0" in out
+    assert "--include-standings" in out
+
+
+def test_include_standings_flag_migrates_contest_standings(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "dfs_tracker.db"
+    _seed_sqlite(db_path)
+    monkeypatch.setattr(
+        migrate_mod,
+        "resolve_database_url",
+        lambda: "postgresql://u:p@localhost/dfs",
+    )
+    written = []
+
+    def fake_upsert(table, rows):
+        written.append((table, len(rows)))
+        return len(rows)
+
+    monkeypatch.setattr(migrate_mod, "upsert_archive_rows", fake_upsert)
+    assert migrate_mod.main(["--sqlite-path", str(db_path), "--include-standings"]) == 0
+    assert written == [
+        ("slates", 1),
+        ("monitored_contests", 1),
+        ("player_performance", 1),
+        ("salary_snapshots", 0),
+        ("contest_standings", 1),
+    ]
+    out = capsys.readouterr().out
+    assert "contest_standings: read 1, upserted 1" in out
+    assert "skipped by default" not in out
+
+
+def _reset_live_postgres() -> None:
+    import psycopg
 
     with psycopg.connect(_LIVE_URL) as conn:
         conn.execute("DROP TABLE IF EXISTS contest_standings")
@@ -128,19 +180,12 @@ def test_migration_upserts_all_tables_and_is_idempotent(tmp_path, monkeypatch, c
         conn.execute("DROP TABLE IF EXISTS slates")
         conn.commit()
 
-    assert migrate_mod.migrate(db_path) == 0
-    first = capsys.readouterr().out
-    assert "slates: read 1, upserted 1" in first
-    assert "monitored_contests: read 1, upserted 1" in first
-    assert "player_performance: read 1, upserted 1" in first
-    assert "contest_standings: read 1, upserted 1" in first
 
-    assert migrate_mod.migrate(db_path) == 0
-    second = capsys.readouterr().out
-    assert "slates: read 1, upserted 1" in second
+def _live_counts() -> dict[str, int]:
+    import psycopg
 
     with psycopg.connect(_LIVE_URL) as conn:
-        counts = {
+        return {
             table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in (
                 "slates",
@@ -149,12 +194,66 @@ def test_migration_upserts_all_tables_and_is_idempotent(tmp_path, monkeypatch, c
                 "contest_standings",
             )
         }
-        conn.execute("DROP TABLE IF EXISTS contest_standings")
-        conn.execute("DROP TABLE IF EXISTS player_performance")
-        conn.execute("DROP TABLE IF EXISTS monitored_contests")
-        conn.execute("DROP TABLE IF EXISTS salary_snapshots")
-        conn.execute("DROP TABLE IF EXISTS slates")
-        conn.commit()
+
+
+@pytest.mark.skipif(not _live_postgres_available(), reason="local Postgres is not available")
+def test_migration_skips_standings_by_default_and_is_idempotent(
+    tmp_path, monkeypatch, capsys
+):
+    db_path = tmp_path / "dfs_tracker.db"
+    _seed_sqlite(db_path)
+    monkeypatch.setenv("DATABASE_URL", _LIVE_URL)
+    monkeypatch.setattr(migrate_mod, "resolve_database_url", lambda: _LIVE_URL)
+    monkeypatch.setattr("src.database.resolve_database_url", lambda: _LIVE_URL)
+    _reset_live_postgres()
+
+    assert migrate_mod.migrate(db_path) == 0
+    first = capsys.readouterr().out
+    assert "slates: read 1, upserted 1" in first
+    assert "monitored_contests: read 1, upserted 1" in first
+    assert "player_performance: read 1, upserted 1" in first
+    assert "salary_snapshots: read 0, upserted 0" in first
+    assert "contest_standings: skipped by default, read 1, upserted 0" in first
+
+    assert migrate_mod.migrate(db_path) == 0
+    second = capsys.readouterr().out
+    assert "slates: read 1, upserted 1" in second
+    assert "contest_standings: skipped by default, read 1, upserted 0" in second
+
+    counts = _live_counts()
+    _reset_live_postgres()
+    assert counts == {
+        "slates": 1,
+        "monitored_contests": 1,
+        "player_performance": 1,
+        "contest_standings": 0,
+    }
+
+
+@pytest.mark.skipif(not _live_postgres_available(), reason="local Postgres is not available")
+def test_migration_include_standings_upserts_all_tables_and_is_idempotent(
+    tmp_path, monkeypatch, capsys
+):
+    db_path = tmp_path / "dfs_tracker.db"
+    _seed_sqlite(db_path)
+    monkeypatch.setenv("DATABASE_URL", _LIVE_URL)
+    monkeypatch.setattr(migrate_mod, "resolve_database_url", lambda: _LIVE_URL)
+    monkeypatch.setattr("src.database.resolve_database_url", lambda: _LIVE_URL)
+    _reset_live_postgres()
+
+    assert migrate_mod.migrate(db_path, include_standings=True) == 0
+    first = capsys.readouterr().out
+    assert "slates: read 1, upserted 1" in first
+    assert "monitored_contests: read 1, upserted 1" in first
+    assert "player_performance: read 1, upserted 1" in first
+    assert "contest_standings: read 1, upserted 1" in first
+
+    assert migrate_mod.migrate(db_path, include_standings=True) == 0
+    second = capsys.readouterr().out
+    assert "contest_standings: read 1, upserted 1" in second
+
+    counts = _live_counts()
+    _reset_live_postgres()
     assert counts == {
         "slates": 1,
         "monitored_contests": 1,

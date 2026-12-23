@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sqlite3
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -132,11 +135,17 @@ def test_harvest_writes_only_sqlite_when_database_url_is_unset(tmp_path, monkeyp
     calls = {"n": 0}
     original = harvest.save_contest
 
-    def wrapped(slate, players, standings, db_path=None):
+    def wrapped(slate, players, standings, db_path=None, include_standings=None):
         calls["n"] += 1
         if db_path is None:
             raise AssertionError("Postgres save should not run")
-        return original(slate, players, standings, db_path)
+        return original(
+            slate,
+            players,
+            standings,
+            db_path,
+            include_standings=include_standings,
+        )
 
     monkeypatch.setattr(harvest, "save_contest", wrapped)
     db_path = tmp_path / "dfs.db"
@@ -162,11 +171,21 @@ def test_harvest_mirrors_to_postgres_when_database_url_is_set(tmp_path, monkeypa
     destinations = []
     original = harvest.save_contest
 
-    def wrapped(slate, players, standings, db_path=None):
+    mirrored = {}
+
+    def wrapped(slate, players, standings, db_path=None, include_standings=None):
         destinations.append(db_path)
         if db_path is None:
+            mirrored["standings"] = list(standings)
+            mirrored["include_standings"] = include_standings
             return None
-        return original(slate, players, standings, db_path)
+        return original(
+            slate,
+            players,
+            standings,
+            db_path,
+            include_standings=include_standings,
+        )
 
     monkeypatch.setattr(harvest, "save_contest", wrapped)
     db_path = tmp_path / "dfs.db"
@@ -182,9 +201,21 @@ def test_harvest_mirrors_to_postgres_when_database_url_is_set(tmp_path, monkeypa
     assert code == 0
     assert destinations[0] == db_path
     assert destinations[1] is None
-    from src.database import get_recent_slates
+    assert mirrored["standings"] == []
+    assert mirrored["include_standings"] is False
+    from src.database import connect, get_recent_slates, search_player_performance
 
     assert list(get_recent_slates(db_path=db_path)["Contest ID"]) == ["1"]
+    conn = connect(db_path)
+    try:
+        sqlite_standings = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = '1'"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert sqlite_standings == 2
+    players = search_player_performance(contest_id="1", db_path=db_path)
+    assert set(players["Player"]) == {"Josh Allen", "Nico Collins"}
 
 
 def test_harvest_keeps_sqlite_and_hides_credentials_when_postgres_fails(
@@ -193,10 +224,16 @@ def test_harvest_keeps_sqlite_and_hides_credentials_when_postgres_fails(
     monkeypatch.setattr(harvest, "resolve_database_url", lambda: _SECRET_URL)
     original = harvest.save_contest
 
-    def wrapped(slate, players, standings, db_path=None):
+    def wrapped(slate, players, standings, db_path=None, include_standings=None):
         if db_path is None:
             raise RuntimeError(f"neon rejected {_SECRET_URL}")
-        return original(slate, players, standings, db_path)
+        return original(
+            slate,
+            players,
+            standings,
+            db_path,
+            include_standings=include_standings,
+        )
 
     monkeypatch.setattr(harvest, "save_contest", wrapped)
     db_path = tmp_path / "dfs.db"
@@ -219,3 +256,92 @@ def test_harvest_keeps_sqlite_and_hides_credentials_when_postgres_fails(
     assert "dual-secret" not in log
     assert _SECRET_URL not in log
     assert "postgresql://" not in log
+
+
+_LIVE_URL = os.environ.get(
+    "DFS_TEST_DATABASE_URL",
+    "postgresql://dfs:dfs@127.0.0.1:5432/dfs_test",
+)
+
+
+def _live_postgres_available() -> bool:
+    try:
+        import psycopg
+
+        conn = psycopg.connect(_LIVE_URL)
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _live_postgres_available(), reason="local Postgres is not available")
+def test_harvest_keeps_sqlite_standings_and_skips_them_on_postgres(
+    tmp_path, monkeypatch
+):
+    import psycopg
+
+    db_path = tmp_path / "dfs.db"
+    log_path = tmp_path / "harvest.log"
+    _seed_harvest(db_path)
+    monkeypatch.setenv("DATABASE_URL", _LIVE_URL)
+    monkeypatch.setattr(harvest, "resolve_database_url", lambda: _LIVE_URL)
+    monkeypatch.setattr("src.database.resolve_database_url", lambda: _LIVE_URL)
+
+    with psycopg.connect(_LIVE_URL) as conn:
+        conn.execute("DROP TABLE IF EXISTS contest_standings")
+        conn.execute("DROP TABLE IF EXISTS player_performance")
+        conn.execute("DROP TABLE IF EXISTS monitored_contests")
+        conn.execute("DROP TABLE IF EXISTS slates")
+        conn.commit()
+
+    code = harvest.run_harvest(
+        db_path,
+        log_path,
+        "session=abc",
+        metadata_loader=lambda _contest_id: dict(_COMPLETED),
+        downloader=lambda _contest_id: _STANDINGS.encode(),
+    )
+    assert code == 0
+
+    sqlite = sqlite3.connect(db_path)
+    try:
+        sqlite_standings = sqlite.execute(
+            "SELECT COUNT(*) FROM contest_standings WHERE contest_id = '1'"
+        ).fetchone()[0]
+        sqlite_players = sqlite.execute(
+            "SELECT COUNT(*) FROM player_performance WHERE contest_id = '1'"
+        ).fetchone()[0]
+        sqlite_slate = sqlite.execute(
+            """
+            SELECT total_entries, cash_cutline, first_place_score
+            FROM slates WHERE contest_id = '1'
+            """
+        ).fetchone()
+    finally:
+        sqlite.close()
+    assert sqlite_standings == 2
+    assert sqlite_players == 2
+    assert sqlite_slate == (2, 150.0, 180.0)
+
+    with psycopg.connect(_LIVE_URL) as conn:
+        pg_standings = conn.execute(
+            "SELECT COUNT(*) FROM contest_standings WHERE contest_id = '1'"
+        ).fetchone()[0]
+        pg_players = conn.execute(
+            "SELECT COUNT(*) FROM player_performance WHERE contest_id = '1'"
+        ).fetchone()[0]
+        pg_slate = conn.execute(
+            """
+            SELECT total_entries, cash_cutline, first_place_score
+            FROM slates WHERE contest_id = '1'
+            """
+        ).fetchone()
+        conn.execute("DROP TABLE IF EXISTS contest_standings")
+        conn.execute("DROP TABLE IF EXISTS player_performance")
+        conn.execute("DROP TABLE IF EXISTS monitored_contests")
+        conn.execute("DROP TABLE IF EXISTS slates")
+        conn.commit()
+    assert pg_standings == 0
+    assert pg_players == 2
+    assert pg_slate == (2, 150.0, 180.0)

@@ -118,6 +118,14 @@ def test_completed_unfinished_and_imported_are_logged(tmp_path):
     allen = players.loc[players["Player"] == "Josh Allen"].iloc[0]
     assert float(allen["Ownership %"]) == 18.4
     assert float(allen["Actual FPTS"]) == 30.2
+    conn = connect(db_path)
+    try:
+        standing_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = '1'"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert standing_count == 2
 
     log = log_path.read_text(encoding="utf-8")
     assert "1 NFL $15K Quarter Jukebox saved entries=2 players=2" in log

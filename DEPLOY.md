@@ -39,10 +39,18 @@ not show the key.
 ## Contest archive
 
 Set `DATABASE_URL` in Streamlit Secrets to a Neon Postgres connection string.
-The app then reads and writes `slates`, `player_performance`,
-`contest_standings`, and `monitored_contests` in that database. `postgres://`
-URLs are accepted. Remote hosts use `sslmode=require` when the URL does not
-already set it.
+The app then reads and writes the contest archive in that database.
+`postgres://` URLs are accepted. Remote hosts use `sslmode=require` when the
+URL does not already set it.
+
+Local SQLite at `data/dfs_tracker.db` keeps the full archive, including every
+opponent lineup in `contest_standings`. Neon Postgres stores `slates`
+(including winning score, cash cutline, and entry count),
+`monitored_contests`, and `player_performance` by default. Raw
+`contest_standings` rows are skipped on Postgres writes so a Free Tier
+database stays well under the 512 MB storage limit. The `contest_standings`
+table is still created, and Streamlit Cloud uploads still parse the standings
+CSV to compute slate metadata and player results.
 
 ```toml
 DATABASE_URL = "postgresql://USER:PASSWORD@HOST/DB?sslmode=require"
@@ -53,10 +61,11 @@ When `DATABASE_URL` is unset, the app keeps using local SQLite at
 file is temporary unless Postgres is configured.
 
 On the local Windows PC, `scripts/sync_contests.py` and
-`scripts/harvest_contests.py` always write `data/dfs_tracker.db` first. When
-`DATABASE_URL` is set they also upsert the same rows to Postgres. A Postgres
-failure is logged without the connection string, and the local SQLite save is
-kept.
+`scripts/harvest_contests.py` always write `data/dfs_tracker.db` first,
+including full `contest_standings`. When `DATABASE_URL` is set, harvest also
+upserts `slates` and `player_performance` to Postgres and skips opponent
+standings. A Postgres failure is logged without the connection string, and
+the local SQLite save is kept.
 
 Copy an existing local archive into Neon with:
 
@@ -64,8 +73,15 @@ Copy an existing local archive into Neon with:
 python scripts/migrate_sqlite_to_postgres.py
 ```
 
-The script is idempotent. Pass `--sqlite-path` or `--db-path` to read a
-different SQLite file.
+By default the script migrates `slates`, `monitored_contests`, and
+`player_performance`, and prints that `contest_standings` was skipped. The
+script is idempotent. Pass `--sqlite-path` or `--db-path` to read a different
+SQLite file. Pass `--include-standings` only after upgrading to a paid
+database that can hold every opponent lineup:
+
+```bash
+python scripts/migrate_sqlite_to_postgres.py --include-standings
+```
 
 Free-tier apps sleep after 12 hours without traffic. The next visit starts
 the app again.

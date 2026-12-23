@@ -231,6 +231,16 @@ def using_postgres(db_path: Optional[str | Path] = None) -> bool:
     return db_path is None and resolve_database_url() is not None
 
 
+def resolve_include_standings(
+    include_standings: Optional[bool] = None,
+    db_path: Optional[str | Path] = None,
+) -> bool:
+    """SQLite keeps opponent lineups. Postgres skips them unless opted in."""
+    if include_standings is not None:
+        return bool(include_standings)
+    return not using_postgres(db_path)
+
+
 def _migrate_player_identity(conn: sqlite3.Connection) -> None:
     """Keep two same-name players when they are on different teams.
 
@@ -764,12 +774,25 @@ def save_contest(
     players: Sequence[Mapping[str, Any]],
     standings: Sequence[Mapping[str, Any]],
     db_path: Optional[str | Path] = None,
+    include_standings: Optional[bool] = None,
 ) -> None:
-    """Replace one contest's slate, players, and standings in a single transaction."""
+    """Replace one contest's slate, players, and standings in a single transaction.
+
+    ``include_standings`` defaults to True on SQLite and False on Postgres so
+    Neon stays small. Pass True to store opponent lineups on Postgres.
+    """
+    write_standings = resolve_include_standings(include_standings, db_path)
 
     def _save(conn: Any) -> None:
         with conn:
-            _write_contest(conn, slate_meta, players, standings, replace=True)
+            _write_contest(
+                conn,
+                slate_meta,
+                players,
+                standings,
+                replace=True,
+                include_standings=write_standings,
+            )
 
     _with_connection(db_path, _save)
 
@@ -817,6 +840,7 @@ def import_standings(
     source_contest_id: str = "",
     imported_at: str = "",
     db_path: Optional[str | Path] = None,
+    include_standings: Optional[bool] = None,
 ) -> ImportResult:
     """Store one contest or results file without replacing a different file.
 
@@ -824,12 +848,17 @@ def import_standings(
     under ``{content_hash}-{imported_at}`` so it does not share the parsed
     fallback key. The same content hash is skipped. A known contest id whose
     stored file differs is kept beside the original under a distinct key.
+
+    ``standings`` is still used by the caller to compute slate cutlines and
+    scores. Raw opponent rows are written when ``include_standings`` is True.
+    The default is True on SQLite and False on Postgres.
     """
     digest = str(content_hash or "").strip().lower()
     if not digest:
         raise ValueError("content_hash is required")
     source_id = str(source_contest_id or "").strip()
     stamp = _import_timestamp(imported_at)
+    write_standings = resolve_include_standings(include_standings, db_path)
 
     def _import(conn: Any) -> ImportResult:
         with conn:
@@ -841,6 +870,7 @@ def import_standings(
                 digest,
                 source_id,
                 stamp,
+                include_standings=write_standings,
             )
 
     return _with_connection(db_path, _import)
@@ -854,6 +884,7 @@ def _import_standings_in_transaction(
     digest: str,
     source_id: str,
     stamp: str,
+    include_standings: bool = True,
 ) -> ImportResult:
     existing_hash = conn.execute(
         "SELECT contest_id FROM slates WHERE content_hash = ?",
@@ -896,7 +927,14 @@ def _import_standings_in_transaction(
     slate["content_hash"] = digest
     slate["imported_at"] = stamp
     slate["archive_note"] = note or None
-    _write_contest(conn, slate, players, standings, replace=False)
+    _write_contest(
+        conn,
+        slate,
+        players,
+        standings,
+        replace=False,
+        include_standings=include_standings,
+    )
     return ImportResult(status, message, key, note)
 
 
@@ -913,6 +951,7 @@ def _write_contest(
     players: Sequence[Mapping[str, Any]],
     standings: Sequence[Mapping[str, Any]],
     replace: bool,
+    include_standings: bool = True,
 ) -> None:
     """Insert one contest. ``replace`` updates an existing contest id in place."""
     contest_id = str(slate_meta.get("contest_id") or "").strip()
@@ -963,10 +1002,11 @@ def _write_contest(
             "DELETE FROM player_performance WHERE contest_id = ?",
             (contest_id,),
         )
-        conn.execute(
-            "DELETE FROM contest_standings WHERE contest_id = ?",
-            (contest_id,),
-        )
+        if include_standings:
+            conn.execute(
+                "DELETE FROM contest_standings WHERE contest_id = ?",
+                (contest_id,),
+            )
     player_sql = """
         INSERT INTO player_performance (
             contest_id, player_name, position, team, salary,
@@ -1007,20 +1047,21 @@ def _write_contest(
             for player in players
         ],
     )
-    conn.executemany(
-        standing_sql,
-        [
-            (
-                contest_id,
-                str(row.get("entry_id") or ""),
-                row.get("entry_name"),
-                row.get("rank"),
-                row.get("points"),
-                row.get("lineup"),
-            )
-            for row in standings
-        ],
-    )
+    if include_standings:
+        conn.executemany(
+            standing_sql,
+            [
+                (
+                    contest_id,
+                    str(row.get("entry_id") or ""),
+                    row.get("entry_name"),
+                    row.get("rank"),
+                    row.get("points"),
+                    row.get("lineup"),
+                )
+                for row in standings
+            ],
+        )
 
 
 def get_recent_slates(

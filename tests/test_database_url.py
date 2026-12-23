@@ -12,6 +12,7 @@ from src.database import (
     normalize_database_url,
     redact_secrets,
     resolve_database_url,
+    resolve_include_standings,
     save_contest,
     slate_exists,
     using_postgres,
@@ -135,6 +136,23 @@ def test_redact_secrets_strips_urls_and_passwords():
     assert "neon_user" not in cleaned
     assert "postgresql://" not in cleaned
     assert "[redacted" in cleaned
+
+
+def test_include_standings_defaults_follow_the_backend(tmp_path, monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr("src.database.resolve_database_url", lambda: None)
+    assert resolve_include_standings() is True
+    assert resolve_include_standings(db_path=tmp_path / "local.db") is True
+
+    monkeypatch.setattr(
+        "src.database.resolve_database_url",
+        lambda: "postgresql://u:p@localhost/dfs",
+    )
+    assert resolve_include_standings() is False
+    assert resolve_include_standings(db_path=tmp_path / "local.db") is True
+    assert resolve_include_standings(True) is True
+    assert resolve_include_standings(False) is False
+    assert resolve_include_standings(True, db_path=tmp_path / "local.db") is True
 
 
 def test_unset_database_url_opens_sqlite(tmp_path, monkeypatch):

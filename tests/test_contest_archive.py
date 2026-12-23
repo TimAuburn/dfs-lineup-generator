@@ -89,6 +89,17 @@ def test_cash_cutline_is_the_lowest_paid_score(tmp_path):
     assert recent.loc[0, "Top Score"] == 180.0
     assert int(recent.loc[0, "Total Entries"]) == 4
 
+    from src.database import connect
+
+    conn = connect(db_path)
+    try:
+        standing_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = 'contest-1'"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert standing_count == 4
+
 
 def test_cash_cutline_survives_a_rank_skipped_by_a_tie():
     standings = """\
@@ -438,6 +449,25 @@ def test_files_with_contest_ids_keep_that_id(tmp_path):
     direct_players = search_player_performance(contest_id="197055070", db_path=direct_path)
     assert players["Player"].tolist() == direct_players["Player"].tolist()
     assert len(get_recent_slates(db_path=db_path)) == 2
+
+    from src.database import connect
+
+    conn = connect(db_path)
+    try:
+        imported_standings = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = '197055070'"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    conn = connect(direct_path)
+    try:
+        direct_standings = conn.execute(
+            "SELECT COUNT(*) AS n FROM contest_standings WHERE contest_id = '197055070'"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert imported_standings == 2
+    assert direct_standings == 2
 
 
 def test_same_contest_id_with_different_content_keeps_both(tmp_path):
