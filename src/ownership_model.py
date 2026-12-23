@@ -24,8 +24,9 @@ from .database import (
     redact_secrets,
     resolve_database_url,
 )
-from .names import person_key
+from .names import normalize_player_name, person_key
 from .presets import ContestPreset
+from .slate_week import dk_team
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_PATH = ROOT / "data" / "ownership_model.json"
@@ -609,8 +610,10 @@ def build_training_dataset(
 ) -> pd.DataFrame:
     """Join snapshots to contest ownership without leaking post-lock features.
 
-    A snapshot matches a contest when at least 60% of players overlap and the
-    contest date is within six days of the snapshot date.
+    Each contest with observed ownership matches the salary snapshot whose
+    players cover at least 60% of that contest's rostered names, the slate
+    type agrees, and the contest date is within six days. Cash, mid-field
+    GPP, and large-field GPP contests on the same slate all contribute rows.
     """
     if snapshots is None or snapshots.empty or slates is None or slates.empty:
         return pd.DataFrame()
@@ -621,50 +624,109 @@ def build_training_dataset(
     results = performances.copy()
     snap["slate_type"] = snap["slate_type"].map(_slate_type_label)
     contest["slate_type"] = contest["slate_type"].map(_slate_type_label)
-    rows: list[dict[str, Any]] = []
-    grouped_snaps = list(snap.groupby("slate_key", sort=False))
-    for slate_key, snap_rows in grouped_snaps:
+    snap_index: list[dict[str, Any]] = []
+    for slate_key, snap_rows in snap.groupby("slate_key", sort=False):
         snap_type = _slate_type_label(snap_rows["slate_type"].iloc[0])
         snap_date = _parse_date(snap_rows["slate_date"].iloc[0] if "slate_date" in snap_rows.columns else "")
         snap_ids = _player_identities(snap_rows, snap_type, salary=True)
-        best = None
-        best_overlap = 0.0
-        for _, slate in contest.iterrows():
-            if _slate_type_label(slate.get("slate_type")) != snap_type:
-                continue
-            contest_date = _parse_date(slate.get("contest_date"))
-            if snap_date and contest_date:
-                if abs((contest_date - snap_date).days) > DATE_WINDOW_DAYS:
-                    continue
-            contest_players = results.loc[results["contest_id"] == slate.get("contest_id")]
-            if contest_players.empty:
-                continue
-            contest_ids = _player_identities(contest_players, snap_type, salary=False)
-            overlap = _overlap_ratio(snap_ids, contest_ids)
-            if overlap > best_overlap:
-                best_overlap = overlap
-                best = (slate, contest_players)
-        if best is None or best_overlap < MIN_PLAYER_OVERLAP:
+        if not snap_ids:
             continue
-        slate, contest_players = best
-        contest_type = classify_contest_type(slate.get("slate_name"), slate.get("total_entries"))
-        actual = _actual_ownership_lookup(contest_players, snap_type)
-        features = prepare_feature_frame(snap_rows, slate_type=snap_type)
-        for _, player in features.iterrows():
-            actual_pct = _match_actual(actual, player, snap_type)
-            if actual_pct is None:
+        snap_index.append(
+            {
+                "slate_key": slate_key,
+                "rows": snap_rows,
+                "slate_type": snap_type,
+                "slate_date": snap_date,
+                "ids": snap_ids,
+                "pool_size": int(len(snap_ids)),
+            }
+        )
+    matched: list[dict[str, Any]] = []
+    for _, slate in contest.iterrows():
+        contest_type_label = _slate_type_label(slate.get("slate_type"))
+        contest_date = _parse_date(slate.get("contest_date"))
+        contest_players = results.loc[results["contest_id"] == slate.get("contest_id")]
+        contest_players = _owned_performance_rows(contest_players)
+        if contest_players.empty:
+            continue
+        contest_ids = _player_identities(contest_players, contest_type_label, salary=False)
+        if not contest_ids:
+            continue
+        candidates: list[tuple[float, int, int, str, dict[str, Any]]] = []
+        for snap_info in snap_index:
+            if snap_info["slate_type"] != contest_type_label:
                 continue
+            date_distance = 0
+            snap_date = snap_info["slate_date"]
+            if snap_date and contest_date:
+                date_distance = abs((contest_date - snap_date).days)
+                if date_distance > DATE_WINDOW_DAYS:
+                    continue
+            overlap = _overlap_ratio(snap_info["ids"], contest_ids)
+            if overlap < MIN_PLAYER_OVERLAP:
+                continue
+            candidates.append(
+                (
+                    overlap,
+                    date_distance,
+                    int(snap_info["pool_size"]),
+                    str(snap_info["slate_key"]),
+                    snap_info,
+                )
+            )
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+        overlap, _distance, _pool, slate_key, snap_info = candidates[0]
+        matched.append(
+            {
+                "slate_key": slate_key,
+                "snap": snap_info,
+                "slate": slate,
+                "players": contest_players,
+                "overlap": overlap,
+                "contest_type": classify_contest_type(slate.get("slate_name"), slate.get("total_entries")),
+            }
+        )
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in matched:
+        grouped.setdefault((str(item["slate_key"]), str(item["contest_type"])), []).append(item)
+    rows: list[dict[str, Any]] = []
+    for (slate_key, contest_type), group in grouped.items():
+        snap_info = group[0]["snap"]
+        snap_rows = snap_info["rows"]
+        snap_type = snap_info["slate_type"]
+        features = prepare_feature_frame(snap_rows, slate_type=snap_type)
+        if features.empty:
+            continue
+        per_contest: list[list[float]] = []
+        weights: list[Optional[float]] = []
+        for item in group:
+            actual = _actual_ownership_lookup(item["players"], snap_type)
+            values = []
+            for _, player in features.iterrows():
+                actual_pct = _match_actual(actual, player, snap_type)
+                values.append(0.0 if actual_pct is None else float(actual_pct))
+            per_contest.append(values)
+            weights.append(_contest_entry_weight(item["slate"]))
+        aggregated = _aggregate_actual_ownership(per_contest, weights)
+        representative = group[0]["slate"]
+        overlap = max(float(item["overlap"]) for item in group)
+        total_entries = _sum_entries(item["slate"] for item in group)
+        slate_date = str(snap_rows["slate_date"].iloc[0] or representative.get("contest_date") or "")
+        contest_ids = ",".join(str(item["slate"].get("contest_id") or "") for item in group)
+        for idx, (_, player) in enumerate(features.iterrows()):
             record = player.to_dict()
             record.update(
                 {
                     "slate_key": slate_key,
-                    "slate_date": str(snap_rows["slate_date"].iloc[0] or slate.get("contest_date") or ""),
-                    "contest_id": slate.get("contest_id"),
+                    "slate_date": slate_date,
+                    "contest_id": contest_ids,
                     "contest_type": contest_type,
-                    "actual_own_pct": actual_pct,
-                    "overlap": best_overlap,
-                    "slate_name": slate.get("slate_name"),
-                    "total_entries": slate.get("total_entries"),
+                    "actual_own_pct": aggregated[idx],
+                    "overlap": overlap,
+                    "slate_name": representative.get("slate_name"),
+                    "total_entries": total_entries,
                 }
             )
             rows.append(record)
@@ -1237,42 +1299,80 @@ def _pool_slot(row: Mapping[str, Any], *, showdown: bool) -> str:
     return "CPT" if slot == "CPT" else "FLEX"
 
 
-def _player_identities(frame: pd.DataFrame, slate_type: str, *, salary: bool) -> set[tuple[str, str]]:
-    identities: set[tuple[str, str]] = set()
+def _owned_performance_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Keep contest player rows that actually recorded ownership."""
+    if frame is None or frame.empty:
+        return pd.DataFrame() if frame is None else frame.iloc[0:0]
+    if "ownership_pct" not in frame.columns:
+        return frame.iloc[0:0]
+    owned = pd.to_numeric(frame["ownership_pct"], errors="coerce")
+    return frame.loc[owned.notna()].copy()
+
+
+def _team_token(value: object) -> str:
+    return dk_team(value)
+
+
+def _is_dst_position(position: object) -> bool:
+    token = str(position or "").split("/")[0].strip().upper()
+    return token in {"DST", "DEF"}
+
+
+def _overlap_name(name: object, position: object) -> str:
+    """Name identity for slate overlap. Standings rows often have no team."""
+    if _is_dst_position(position) or person_key(name, None, position)[0] == "dst":
+        return normalize_player_name(name)
+    return person_key(name, None, position)[0]
+
+
+def _join_name(name: object, team: object, position: object) -> str:
+    """Join key name: team-qualified DST when team is known, else the nickname."""
+    club = _team_token(team)
+    if _is_dst_position(position) or person_key(name, club or None, position)[0] == "dst":
+        if club:
+            return f"dst:{club}"
+        return normalize_player_name(name) or "dst"
+    return person_key(name, None, position)[0]
+
+
+def _player_identities(frame: pd.DataFrame, slate_type: str, *, salary: bool) -> set[str]:
+    identities: set[str] = set()
     name_col = "player_name" if "player_name" in frame.columns else "Name"
-    team_col = "team" if "team" in frame.columns else "TeamAbbrev"
     pos_col = "position" if "position" in frame.columns else "Position"
     for _, row in frame.iterrows():
         position = model_position(slate_type, row.get(pos_col))
         if slate_type == "Showdown" and salary and position == "CPT":
             continue
-        key = person_key(row.get(name_col), row.get(team_col), row.get(pos_col))
-        if key[0]:
+        key = _overlap_name(row.get(name_col), row.get(pos_col))
+        if key:
             identities.add(key)
     return identities
 
 
-def _overlap_ratio(left: set[tuple[str, str]], right: set[tuple[str, str]]) -> float:
+def _overlap_ratio(left: set[str], right: set[str]) -> float:
+    """Share of contest rostered names that appear in the salary or prediction pool."""
     if not left or not right:
         return 0.0
-    inter = len(left & right)
-    return inter / float(max(len(left), len(right)))
+    return len(left & right) / float(len(right))
 
 
 def _actual_ownership_lookup(players: pd.DataFrame, slate_type: str) -> dict[tuple[str, str, str], float]:
     lookup: dict[tuple[str, str, str], float] = {}
-    for _, row in players.iterrows():
+    owned = _owned_performance_rows(players) if players is not None and "ownership_pct" in getattr(players, "columns", []) else players
+    if owned is None or owned.empty:
+        return lookup
+    for _, row in owned.iterrows():
         own = _ownership_to_pct(row.get("ownership_pct"))
         if own is None:
             continue
-        name = str(row.get("player_name") or "").strip()
-        team = str(row.get("team") or "").strip().upper()
+        team = _team_token(row.get("team"))
         position = model_position(slate_type, row.get("position"))
-        key_name = person_key(name, team or None, row.get("position"))[0]
-        lookup[(key_name, team, position)] = own
-        lookup[(key_name, "", position)] = own
-        lookup[(key_name, team, "")] = own
-        lookup[(key_name, "", "")] = own
+        if team:
+            key_name = _join_name(row.get("player_name"), team, row.get("position"))
+            lookup[(key_name, team, position)] = own
+        else:
+            key_name = _overlap_name(row.get("player_name"), row.get("position"))
+            lookup[(key_name, "", position)] = own
     return lookup
 
 
@@ -1281,23 +1381,62 @@ def _match_actual(
     player: Mapping[str, Any],
     slate_type: str,
 ) -> Optional[float]:
-    key_name = person_key(player.get("player_name"), player.get("team"), player.get("position"))[0]
-    team = str(player.get("team") or "").strip().upper()
+    team = _team_token(player.get("team"))
     position = model_position(slate_type, player.get("position"))
+    team_name = _join_name(player.get("player_name"), team, player.get("position"))
+    fallback_name = _overlap_name(player.get("player_name"), player.get("position"))
     for candidate in (
-        (key_name, team, position),
-        (key_name, "", position),
-        (key_name, team, ""),
-        (key_name, "", ""),
+        (team_name, team, position),
+        (fallback_name, "", position),
     ):
         if candidate in lookup:
             return float(lookup[candidate])
     if slate_type == "Showdown":
         football = str(player.get("position") or "")
-        for candidate in ((key_name, team, football), (key_name, "", football)):
+        for candidate in ((team_name, team, football), (fallback_name, "", football)):
             if candidate in lookup:
                 return float(lookup[candidate])
     return None
+
+
+def _contest_entry_weight(slate: Mapping[str, Any]) -> Optional[float]:
+    for key in ("entry_count", "total_entries"):
+        entries = _optional_float(slate.get(key) if hasattr(slate, "get") else None)
+        if entries is not None and entries > 0:
+            return float(entries)
+    return None
+
+
+def _aggregate_actual_ownership(
+    per_contest: Sequence[Sequence[float]],
+    weights: Sequence[Optional[float]],
+) -> list[float]:
+    if not per_contest:
+        return []
+    width = len(per_contest[0])
+    use_weights = all(weight is not None and weight > 0 for weight in weights) and len(weights) == len(per_contest)
+    totals = [0.0] * width
+    weight_sum = 0.0
+    for values, weight in zip(per_contest, weights):
+        scale = float(weight) if use_weights else 1.0
+        weight_sum += scale
+        for idx, value in enumerate(values):
+            totals[idx] += float(value) * scale
+    if weight_sum <= 0:
+        return [0.0] * width
+    return [total / weight_sum for total in totals]
+
+
+def _sum_entries(slates: Iterable[Mapping[str, Any]]) -> Optional[float]:
+    total = 0.0
+    seen = False
+    for slate in slates:
+        weight = _contest_entry_weight(slate)
+        if weight is None:
+            continue
+        total += weight
+        seen = True
+    return total if seen else None
 
 
 def _ownership_to_pct(value: object) -> Optional[float]:

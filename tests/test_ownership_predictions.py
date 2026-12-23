@@ -159,6 +159,86 @@ def test_accuracy_summary_matches_overlap_and_reports_mae_and_spearman(tmp_path)
     assert summary["by_contest_type"]["large_gpp"]["matched_players"] == 6
 
 
+def test_accuracy_summary_matches_empty_standings_team_and_larger_prediction_pool(tmp_path):
+    db_path = tmp_path / "dfs.db"
+    teams = ("KC", "BUF", "PHI", "DAL", "DET", "GB")
+    positions = ("QB", "RB", "WR", "TE", "DST")
+    pool = []
+    for i in range(60):
+        position = positions[i % 5]
+        team = teams[i % 6]
+        name = f"{team} DST {i:02d}" if position == "DST" else f"Archive Player {i:02d}"
+        pool.append((name, position, team, 4000 + i * 40, 8.0 + (i % 10)))
+    rostered = pool[:20]
+    save_contest(
+        {
+            "contest_id": "acc-empty-team",
+            "slate_name": "NFL Milly Maker",
+            "sport": "NFL",
+            "slate_type": "Classic",
+            "contest_date": "2026-09-11",
+            "total_entries": 150000,
+            "entry_fee": 20,
+            "cash_cutline": 100,
+            "first_place_score": 180,
+        },
+        [
+            {
+                "player_name": name,
+                "position": position,
+                "team": "",
+                "salary": salary,
+                "ownership_pct": 0.05 + (idx * 0.01),
+                "actual_fpts": 12.0,
+            }
+            for idx, (name, position, _team, salary, _fppg) in enumerate(rostered)
+        ],
+        [],
+        db_path,
+    )
+    save_salary_snapshot(
+        [
+            {
+                "slate_key": "slate-empty-team",
+                "slate_type": "Classic",
+                "slate_date": "2026-09-10",
+                "source_name": "DKSalaries.csv",
+                "player_name": name,
+                "position": position,
+                "team": team,
+                "salary": salary,
+                "avg_fppg": fppg,
+                "game_info": "KC@BUF 09/10/2026 08:20PM ET",
+                "imported_at": "2026-09-10T12:00:00Z",
+            }
+            for name, position, team, salary, fppg in pool
+        ],
+        db_path,
+    )
+    save_ownership_predictions(
+        [
+            _row(
+                slate_key="slate-empty-team",
+                player_name=name,
+                position=position,
+                team=team,
+                predicted_own_pct=(0.05 + (idx * 0.01)) * 100.0 + 1.5 if idx < 20 else 1.5,
+                own_low_pct=0.0,
+                own_high_pct=40.0,
+            )
+            for idx, (name, position, team, _salary, _fppg) in enumerate(pool)
+        ],
+        db_path,
+    )
+    summary = get_ownership_accuracy_summary(db_path)
+    assert summary["empty"] is False
+    assert summary["matched_slates"] == 1
+    assert summary["matched_players"] == 60
+    assert summary["mae"] == pytest.approx(1.5, abs=1e-6)
+    assert summary["spearman"] == pytest.approx(1.0, abs=1e-6)
+    assert summary["by_contest_type"]["large_gpp"]["matched_players"] == 60
+
+
 def _live_postgres_available() -> bool:
     try:
         import psycopg

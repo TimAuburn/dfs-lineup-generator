@@ -850,8 +850,10 @@ def get_ownership_accuracy_summary(
 ) -> dict[str, Any]:
     """Held-out MAE and Spearman of saved predictions versus post-slate ownership.
 
-    Predictions match a contest when player-set overlap is at least 60% and the
-    contest date is within six days of the prediction slate date.
+    Predictions match a contest when at least 60% of that contest's rostered
+    names appear in the prediction pool and the contest date is within six days
+    of the prediction slate date. Standings rows with an empty team still join
+    on the normalized player name.
     """
     predictions = get_ownership_predictions(db_path=db_path)
     empty = {
@@ -962,6 +964,7 @@ def _match_predictions_to_actuals(
         _actual_ownership_lookup,
         _match_actual,
         _overlap_ratio,
+        _owned_performance_rows,
         _parse_date,
         _player_identities,
         _slate_type_label,
@@ -983,7 +986,9 @@ def _match_predictions_to_actuals(
             contest_date = _parse_date(slate.get("contest_date"))
             if snap_date and contest_date and abs((contest_date - snap_date).days) > DATE_WINDOW_DAYS:
                 continue
-            contest_players = performances.loc[performances["contest_id"] == slate.get("contest_id")]
+            contest_players = _owned_performance_rows(
+                performances.loc[performances["contest_id"] == slate.get("contest_id")]
+            )
             if contest_players.empty:
                 continue
             contest_ids = _player_identities(contest_players, snap_type, salary=False)
@@ -997,7 +1002,7 @@ def _match_predictions_to_actuals(
         for _, player in pred_rows.iterrows():
             actual_pct = _match_actual(actual, player, snap_type)
             predicted = _optional_float(player.get("predicted_own_pct"))
-            if actual_pct is None or predicted is None:
+            if predicted is None:
                 continue
             rows.append(
                 {
@@ -1005,7 +1010,7 @@ def _match_predictions_to_actuals(
                     "contest_type": contest_type,
                     "player_name": player.get("player_name"),
                     "predicted_own_pct": predicted,
-                    "actual_own_pct": actual_pct,
+                    "actual_own_pct": 0.0 if actual_pct is None else actual_pct,
                 }
             )
     return pd.DataFrame(rows)
