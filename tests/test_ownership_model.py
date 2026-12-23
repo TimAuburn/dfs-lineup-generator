@@ -308,3 +308,270 @@ def test_cli_redacts_database_url_when_postgres_is_requested(monkeypatch, capsys
     assert "DATABASE_URL is not set" in err
     assert secret not in err
     assert "secret-pass" not in err
+
+
+_CLASSIC_TEAMS = ("KC", "BUF", "PHI", "DAL", "DET", "GB", "SF", "SEA", "BAL", "CIN")
+_CLASSIC_POSITIONS = ("QB", "RB", "WR", "TE", "DST")
+
+
+def _classic_snapshot_pool(n: int = 60) -> list[dict]:
+    rows = []
+    for i in range(n):
+        position = _CLASSIC_POSITIONS[i % len(_CLASSIC_POSITIONS)]
+        team = _CLASSIC_TEAMS[i % len(_CLASSIC_TEAMS)]
+        name = f"{team} DST {i:02d}" if position == "DST" else f"Classic Player {i:02d}"
+        rows.append(
+            {
+                "player_name": name,
+                "position": position,
+                "team": team,
+                "salary": 3500 + (i * 50),
+                "avg_fppg": 8.0 + (i % 12),
+                "game_info": f"{team}@BUF 09/10/2026 01:00PM ET",
+            }
+        )
+    return rows
+
+
+def _snapshot_frame(players: list[dict], *, slate_key: str, slate_date: str, slate_type: str) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            _snapshot_row(player, slate_key=slate_key, slate_date=slate_date, slate_type=slate_type)
+            for player in players
+        ]
+    )
+
+
+def _standings_performance(
+    players: list[dict],
+    *,
+    contest_id: str,
+    ownership: dict[tuple[str, str], float],
+    team: str = "",
+) -> pd.DataFrame:
+    rows = []
+    for player in players:
+        key = (player["player_name"], player["position"])
+        if key not in ownership:
+            continue
+        rows.append(
+            {
+                "contest_id": contest_id,
+                "player_name": player["player_name"],
+                "position": player["position"],
+                "team": team,
+                "salary": player.get("salary"),
+                "ownership_pct": ownership[key],
+                "actual_fpts": 10.0,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _slate_row(contest_id: str, name: str, entries: int, *, slate_type: str = "Classic", date: str = "2026-09-10"):
+    return {
+        "contest_id": contest_id,
+        "slate_name": name,
+        "slate_type": slate_type,
+        "contest_date": date,
+        "total_entries": entries,
+    }
+
+
+def test_training_join_matches_empty_standings_team_and_smaller_contest_pool():
+    """DK standings omit Team, and a contest lists far fewer players than DKSalaries."""
+    pool = _classic_snapshot_pool(60)
+    snapshots = _snapshot_frame(pool, slate_key="classic-main", slate_date="2026-09-10", slate_type="Classic")
+    rostered = pool[:20]
+    ownership = {(row["player_name"], row["position"]): 0.08 + (i * 0.01) for i, row in enumerate(rostered)}
+    slates = pd.DataFrame([_slate_row("c-cash", "NFL Double Up", 800)])
+    performances = _standings_performance(rostered, contest_id="c-cash", ownership=ownership, team="")
+    # Unowned salary-import rows must not enter the contest identity set.
+    performances = pd.concat(
+        [
+            performances,
+            pd.DataFrame(
+                [
+                    {
+                        "contest_id": "c-cash",
+                        "player_name": "Ghost Bench Player",
+                        "position": "WR",
+                        "team": "",
+                        "salary": 3000,
+                        "ownership_pct": None,
+                        "actual_fpts": None,
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    dataset = build_training_dataset(snapshots, slates, performances)
+    assert not dataset.empty
+    assert set(dataset["contest_type"]) == {"cash"}
+    assert len(dataset) == 60
+    mahomes_like = dataset.loc[dataset["player_name"].eq(rostered[0]["player_name"])].iloc[0]
+    assert float(mahomes_like["actual_own_pct"]) == pytest.approx(8.0)
+    unrostered = dataset.loc[~dataset["player_name"].isin({row["player_name"] for row in rostered})]
+    assert not unrostered.empty
+    assert (unrostered["actual_own_pct"] == 0.0).all()
+    dst = dataset.loc[dataset["position"].eq("DST")]
+    rostered_dst = {row["player_name"] for row in rostered if row["position"] == "DST"}
+    assert set(dst.loc[dst["player_name"].isin(rostered_dst), "actual_own_pct"]) <= set(
+        float(ownership[(name, "DST")]) * 100.0 for name in rostered_dst
+    )
+
+
+def test_training_keeps_cash_mid_and_large_gpp_on_the_same_slate():
+    pool = _classic_snapshot_pool(60)
+    snapshots = _snapshot_frame(pool, slate_key="classic-main", slate_date="2026-09-10", slate_type="Classic")
+    rostered = pool[:20]
+    contests = (
+        ("c-cash", "NFL Double Up", 400, "cash", 0.22),
+        ("c-mid", "NFL $12K mini-MAX", 1800, "mid_gpp", 0.14),
+        ("c-large", "NFL Milly Maker", 120000, "large_gpp", 0.09),
+    )
+    slates = pd.DataFrame([_slate_row(cid, name, entries) for cid, name, entries, _kind, _own in contests])
+    frames = []
+    for cid, _name, _entries, _kind, own in contests:
+        ownership = {(row["player_name"], row["position"]): own for row in rostered}
+        frames.append(_standings_performance(rostered, contest_id=cid, ownership=ownership, team=""))
+    dataset = build_training_dataset(snapshots, slates, pd.concat(frames, ignore_index=True))
+    assert set(dataset["contest_type"]) == {"cash", "mid_gpp", "large_gpp"}
+    assert dataset.groupby("contest_type").size().to_dict() == {"cash": 60, "mid_gpp": 60, "large_gpp": 60}
+    target = rostered[1]["player_name"]
+    by_type = dataset.loc[dataset["player_name"].eq(target)].set_index("contest_type")["actual_own_pct"]
+    assert float(by_type["cash"]) == pytest.approx(22.0)
+    assert float(by_type["mid_gpp"]) == pytest.approx(14.0)
+    assert float(by_type["large_gpp"]) == pytest.approx(9.0)
+
+
+def test_training_aggregates_same_contest_type_with_entry_weights():
+    pool = _classic_snapshot_pool(60)
+    snapshots = _snapshot_frame(pool, slate_key="classic-main", slate_date="2026-09-10", slate_type="Classic")
+    rostered = pool[:20]
+    slates = pd.DataFrame(
+        [
+            _slate_row("c-cash-a", "NFL Double Up", 100),
+            _slate_row("c-cash-b", "NFL 50/50", 300),
+        ]
+    )
+    first = {(row["player_name"], row["position"]): 0.10 for row in rostered}
+    second = {(row["player_name"], row["position"]): 0.30 for row in rostered}
+    performances = pd.concat(
+        [
+            _standings_performance(rostered, contest_id="c-cash-a", ownership=first, team=""),
+            _standings_performance(rostered, contest_id="c-cash-b", ownership=second, team=""),
+        ],
+        ignore_index=True,
+    )
+    dataset = build_training_dataset(snapshots, slates, performances)
+    assert set(dataset["contest_type"]) == {"cash"}
+    assert len(dataset) == 60
+    target = rostered[2]["player_name"]
+    actual = float(dataset.loc[dataset["player_name"].eq(target), "actual_own_pct"].iloc[0])
+    # 100-entry contest at 10% and 300-entry contest at 30% -> 25%.
+    assert actual == pytest.approx(25.0)
+
+
+def test_showdown_training_matches_cpt_and_flex_with_empty_standings_team():
+    showdown_players = []
+    names = [
+        ("Patrick Mahomes", "KC", "QB"),
+        ("Josh Allen", "BUF", "QB"),
+        ("Isiah Pacheco", "KC", "RB"),
+        ("James Cook", "BUF", "RB"),
+        ("Travis Kelce", "KC", "TE"),
+        ("Dalton Kincaid", "BUF", "TE"),
+        ("Xavier Worthy", "KC", "WR"),
+        ("Khalil Shakir", "BUF", "WR"),
+        ("Chiefs", "KC", "DST"),
+        ("Bills", "BUF", "DST"),
+    ]
+    for name, team, _pos in names:
+        for slot, salary in (("CPT", 12000), ("FLEX", 8000)):
+            showdown_players.append(
+                {
+                    "player_name": name,
+                    "position": slot,
+                    "team": team,
+                    "salary": salary,
+                    "avg_fppg": 12.0,
+                    "game_info": "KC@BUF 09/10/2026 08:20PM ET",
+                }
+            )
+    snapshots = _snapshot_frame(
+        showdown_players, slate_key="showdown-kc-buf", slate_date="2026-09-10", slate_type="Showdown"
+    )
+    rostered = [
+        ("Patrick Mahomes", "CPT", 0.18),
+        ("Patrick Mahomes", "FLEX", 0.31),
+        ("Josh Allen", "CPT", 0.22),
+        ("Josh Allen", "FLEX", 0.28),
+        ("Travis Kelce", "FLEX", 0.19),
+        ("Chiefs", "CPT", 0.07),
+        ("Bills", "FLEX", 0.11),
+    ]
+    performances = pd.DataFrame(
+        [
+            {
+                "contest_id": "sd-gpp",
+                "player_name": name,
+                "position": slot,
+                "team": "",
+                "salary": None,
+                "ownership_pct": own,
+                "actual_fpts": 11.0,
+            }
+            for name, slot, own in rostered
+        ]
+    )
+    slates = pd.DataFrame(
+        [_slate_row("sd-gpp", "NFL Showdown $15K", 2400, slate_type="Showdown")]
+    )
+    dataset = build_training_dataset(snapshots, slates, performances)
+    assert not dataset.empty
+    assert set(dataset["position"]) <= {"CPT", "FLEX"}
+    mahomes_cpt = dataset.loc[
+        dataset["player_name"].eq("Patrick Mahomes") & dataset["position"].eq("CPT")
+    ].iloc[0]
+    mahomes_flex = dataset.loc[
+        dataset["player_name"].eq("Patrick Mahomes") & dataset["position"].eq("FLEX")
+    ].iloc[0]
+    chiefs_cpt = dataset.loc[dataset["player_name"].eq("Chiefs") & dataset["position"].eq("CPT")].iloc[0]
+    bills_flex = dataset.loc[dataset["player_name"].eq("Bills") & dataset["position"].eq("FLEX")].iloc[0]
+    kelce_cpt = dataset.loc[dataset["player_name"].eq("Travis Kelce") & dataset["position"].eq("CPT")].iloc[0]
+    assert float(mahomes_cpt["actual_own_pct"]) == pytest.approx(18.0)
+    assert float(mahomes_flex["actual_own_pct"]) == pytest.approx(31.0)
+    assert float(chiefs_cpt["actual_own_pct"]) == pytest.approx(7.0)
+    assert float(bills_flex["actual_own_pct"]) == pytest.approx(11.0)
+    assert float(kelce_cpt["actual_own_pct"]) == pytest.approx(0.0)
+
+
+def test_training_picks_best_slate_key_by_overlap_then_date():
+    main_pool = _classic_snapshot_pool(60)
+    other_pool = [
+        {
+            "player_name": f"Other Player {i:02d}" if _CLASSIC_POSITIONS[i % 5] != "DST" else f"Other DST {i:02d}",
+            "position": _CLASSIC_POSITIONS[i % 5],
+            "team": _CLASSIC_TEAMS[i % 6],
+            "salary": 4000,
+            "avg_fppg": 9.0,
+            "game_info": "KC@BUF 09/11/2026 01:00PM ET",
+        }
+        for i in range(60)
+    ]
+    snapshots = pd.concat(
+        [
+            _snapshot_frame(main_pool, slate_key="classic-main", slate_date="2026-09-10", slate_type="Classic"),
+            _snapshot_frame(other_pool, slate_key="classic-other", slate_date="2026-09-11", slate_type="Classic"),
+        ],
+        ignore_index=True,
+    )
+    rostered = main_pool[:20]
+    ownership = {(row["player_name"], row["position"]): 0.12 for row in rostered}
+    slates = pd.DataFrame([_slate_row("c-mid", "NFL $12K mini-MAX", 1500)])
+    performances = _standings_performance(rostered, contest_id="c-mid", ownership=ownership, team="")
+    dataset = build_training_dataset(snapshots, slates, performances)
+    assert set(dataset["slate_key"]) == {"classic-main"}
+    assert (dataset["contest_type"] == "mid_gpp").all()
