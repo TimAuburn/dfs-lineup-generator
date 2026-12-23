@@ -165,7 +165,8 @@ def _mirror_contest_to_postgres(
     if not resolve_database_url():
         return
     try:
-        save_contest(slate, players, standings)
+        # Keep Neon small: mirror slate metadata and player results only.
+        save_contest(slate, players, [], include_standings=False)
     except Exception as exc:  # noqa: BLE001 - local SQLite save already succeeded
         _log(
             log_path,
