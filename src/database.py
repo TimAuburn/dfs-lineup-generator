@@ -113,6 +113,27 @@ CREATE TABLE IF NOT EXISTS ownership_predictions (
     predicted_at TEXT NOT NULL,
     UNIQUE (slate_key, contest_type, player_name, team, position)
 );
+
+CREATE TABLE IF NOT EXISTS my_contest_entries (
+    entry_key TEXT PRIMARY KEY,
+    contest_id TEXT,
+    contest_name TEXT,
+    sport TEXT,
+    slate_type TEXT,
+    contest_tier TEXT,
+    entry_date TEXT,
+    entry_fee REAL,
+    winnings REAL,
+    winnings_ticket REAL,
+    is_ticket INTEGER DEFAULT 0,
+    is_refunded INTEGER DEFAULT 0,
+    entry_rank INTEGER,
+    field_size INTEGER,
+    places_paid INTEGER,
+    points REAL,
+    raw_source TEXT,
+    imported_at TEXT
+);
 """
 
 _SALARY_SNAPSHOT_INDEX_SQL = """
@@ -207,6 +228,27 @@ CREATE TABLE IF NOT EXISTS ownership_predictions (
     model_version TEXT NOT NULL,
     predicted_at TEXT NOT NULL,
     UNIQUE (slate_key, contest_type, player_name, team, position)
+);
+
+CREATE TABLE IF NOT EXISTS my_contest_entries (
+    entry_key TEXT PRIMARY KEY,
+    contest_id TEXT,
+    contest_name TEXT,
+    sport TEXT,
+    slate_type TEXT,
+    contest_tier TEXT,
+    entry_date TEXT,
+    entry_fee DOUBLE PRECISION,
+    winnings DOUBLE PRECISION,
+    winnings_ticket DOUBLE PRECISION,
+    is_ticket BOOLEAN DEFAULT FALSE,
+    is_refunded BOOLEAN DEFAULT FALSE,
+    entry_rank INTEGER,
+    field_size INTEGER,
+    places_paid INTEGER,
+    points DOUBLE PRECISION,
+    raw_source TEXT,
+    imported_at TEXT
 );
 """
 
@@ -1338,6 +1380,142 @@ def save_monitored_contests(
         return len(rows)
 
     return _with_connection(db_path, _save)
+
+
+_MY_CONTEST_ENTRY_UPSERT_SQL = """
+INSERT INTO my_contest_entries (
+    entry_key, contest_id, contest_name, sport, slate_type, contest_tier,
+    entry_date, entry_fee, winnings, winnings_ticket, is_ticket, is_refunded,
+    entry_rank, field_size, places_paid, points, raw_source, imported_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (entry_key) DO UPDATE SET
+    contest_id = excluded.contest_id,
+    contest_name = excluded.contest_name,
+    sport = excluded.sport,
+    slate_type = excluded.slate_type,
+    contest_tier = excluded.contest_tier,
+    entry_date = excluded.entry_date,
+    entry_fee = excluded.entry_fee,
+    winnings = excluded.winnings,
+    winnings_ticket = excluded.winnings_ticket,
+    is_ticket = excluded.is_ticket,
+    is_refunded = excluded.is_refunded,
+    entry_rank = excluded.entry_rank,
+    field_size = excluded.field_size,
+    places_paid = excluded.places_paid,
+    points = excluded.points,
+    raw_source = excluded.raw_source,
+    imported_at = excluded.imported_at
+"""
+
+
+def _flag_value(value: object, postgres: bool) -> Any:
+    if isinstance(value, str):
+        flag = value.strip().lower() in {"1", "true", "yes", "t"}
+    else:
+        flag = bool(value)
+    if postgres:
+        return flag
+    return 1 if flag else 0
+
+
+def _optional_int(value: object) -> Optional[int]:
+    number = _optional_float(value)
+    if number is None:
+        return None
+    return int(round(number))
+
+
+def _my_contest_entry_tuple(row: Mapping[str, Any], postgres: bool) -> tuple[Any, ...]:
+    entry_key = str(row.get("entry_key") or "").strip()
+    if not entry_key:
+        raise ValueError("my contest entry rows need entry_key")
+    return (
+        entry_key,
+        _blank_to_none(row.get("contest_id")),
+        _blank_to_none(row.get("contest_name")),
+        _blank_to_none(row.get("sport")),
+        _blank_to_none(row.get("slate_type")),
+        _blank_to_none(row.get("contest_tier")),
+        _blank_to_none(row.get("entry_date")),
+        _optional_float(row.get("entry_fee")),
+        _optional_float(row.get("winnings")),
+        _optional_float(row.get("winnings_ticket")),
+        _flag_value(row.get("is_ticket"), postgres),
+        _flag_value(row.get("is_refunded"), postgres),
+        _optional_int(row.get("entry_rank")),
+        _optional_int(row.get("field_size")),
+        _optional_int(row.get("places_paid")),
+        _optional_float(row.get("points")),
+        _blank_to_none(row.get("raw_source")),
+        _import_timestamp(str(row.get("imported_at") or "")),
+    )
+
+
+def save_my_contest_entries(
+    rows: Sequence[Mapping[str, Any]],
+    db_path: Optional[str | Path] = None,
+) -> dict[str, int]:
+    """Upsert personal DraftKings contest entries keyed by ``entry_key``.
+
+    Overlapping imports update the existing row in place, so the same entry
+    is never counted twice. Returns processed/upserted counts.
+    """
+    unique: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        key = str(row.get("entry_key") or "").strip()
+        if not key:
+            raise ValueError("my contest entry rows need entry_key")
+        unique[key] = row
+    payload_rows = list(unique.values())
+    if not payload_rows:
+        return {"processed": 0, "upserted": 0, "inserted": 0, "updated": 0}
+
+    def _save(conn: Any) -> dict[str, int]:
+        postgres = isinstance(conn, _PostgresArchive)
+        payload = [_my_contest_entry_tuple(row, postgres) for row in payload_rows]
+        keys = [item[0] for item in payload]
+        placeholders = ", ".join("?" for _ in keys)
+        with conn:
+            existing = {
+                str(found["entry_key"] if isinstance(found, Mapping) else found[0])
+                for found in conn.execute(
+                    f"SELECT entry_key FROM my_contest_entries WHERE entry_key IN ({placeholders})",
+                    keys,
+                ).fetchall()
+            }
+            conn.executemany(_MY_CONTEST_ENTRY_UPSERT_SQL, payload)
+        updated = sum(1 for key in keys if key in existing)
+        inserted = len(keys) - updated
+        return {
+            "processed": len(rows),
+            "upserted": len(payload),
+            "inserted": inserted,
+            "updated": updated,
+        }
+
+    return _with_connection(db_path, _save)
+
+
+def persist_my_contest_entries_local_first(
+    rows: Sequence[Mapping[str, Any]],
+    sqlite_path: Optional[str | Path] = None,
+    *,
+    include_postgres: bool = True,
+) -> tuple[dict[str, int], Optional[str]]:
+    """Write SQLite first, then mirror to Postgres when ``DATABASE_URL`` is set."""
+    path = Path(sqlite_path) if sqlite_path else DEFAULT_DB_PATH
+    saved = save_my_contest_entries(rows, path)
+    if not include_postgres:
+        return saved, None
+    database_url = resolve_database_url()
+    if not database_url:
+        return saved, None
+    try:
+        save_my_contest_entries(rows)
+    except Exception as exc:  # noqa: BLE001 - local SQLite save already succeeded
+        return saved, redact_secrets(exc, database_url)
+    return saved, None
 
 
 def import_standings(
