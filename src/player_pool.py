@@ -157,22 +157,28 @@ def apply_pool_edits(
         )
         if not bool(mask.any()):
             continue
-        include = _as_bool(edit.get("Include"), default=True)
-        captain = _as_bool(edit.get("Captain"), default=True) if showdown else True
-        lock = _as_bool(edit.get("Lock"), default=False)
-        updated.loc[mask, "Include"] = include
-        updated.loc[mask, "Captain"] = captain
-        updated.loc[mask, "Lock"] = lock
-        ownership = _percent_to_fraction(edit.get("Ownership %"))
-        updated.loc[mask, "Ownership"] = pd.NA if pd.isna(ownership) else ownership
+        if "Include" in edited.columns:
+            updated.loc[mask, "Include"] = _as_bool(edit.get("Include"), default=True)
+        if showdown:
+            if "Captain" in edited.columns:
+                updated.loc[mask, "Captain"] = _as_bool(edit.get("Captain"), default=True)
+        else:
+            updated.loc[mask, "Captain"] = True
+        if "Lock" in edited.columns:
+            updated.loc[mask, "Lock"] = _as_bool(edit.get("Lock"), default=False)
+        if "Ownership %" in edited.columns:
+            ownership = _percent_to_fraction(edit.get("Ownership %"))
+            updated.loc[mask, "Ownership"] = pd.NA if pd.isna(ownership) else ownership
         if "Max Exp %" in edited.columns:
             max_exposure = _max_exposure_fraction(edit.get("Max Exp %"))
             updated.loc[mask, "MaxExposure"] = pd.NA if pd.isna(max_exposure) else max_exposure
-        if showdown:
+        if showdown and "Captain %" in edited.columns:
             captain_rate = _percent_to_fraction(edit.get("Captain %"))
             updated.loc[mask, "CaptainExposure"] = (
                 pd.NA if pd.isna(captain_rate) else captain_rate
             )
+        if "Projection" not in edited.columns:
+            continue
         projection = pd.to_numeric(edit.get("Projection"), errors="coerce")
         if pd.isna(projection):
             continue

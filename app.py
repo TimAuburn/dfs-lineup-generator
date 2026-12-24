@@ -171,6 +171,15 @@ from src.player_pool import (
     set_locked,
     stamp_projection_baseline,
 )
+from src.pool_editor import (
+    POS_TEAM_COLUMN,
+    editor_filters_active,
+    hide_inactive_editor_rows,
+    merge_editor_writeback,
+    player_pool_count_caption,
+    player_pool_editor_columns,
+    with_pos_team,
+)
 from src.sleeper import (
     SCORING_COLUMNS,
     drop_stale_scoring_session,
@@ -280,11 +289,17 @@ def _player_editor_key(
     selected_positions: list[str] | None,
     selected_games: list[str] | None,
     generation: int,
+    *,
+    num_lineups: int = 1,
+    show_model_details: bool = False,
+    exclude_inactive: bool = True,
 ) -> str:
     """One identity for the player table.
 
     Filters and odds are part of it. Reset bumps ``generation`` so a retained
     projection edit is not replayed. Lock and include already live on the pool.
+    Column-set and injury-visibility changes remount the table so a hidden
+    cell is not replayed onto a different layout.
     """
     return (
         f"player_editor_{contest_format.value}_"
@@ -294,8 +309,19 @@ def _player_editor_key(
         f"{name_query}_"
         f"{','.join(selected_positions or [])}_"
         f"{','.join(selected_games or [])}_"
-        f"{int(generation)}"
+        f"{int(generation)}_"
+        f"{int(num_lineups)}_"
+        f"{int(bool(show_model_details))}_"
+        f"{int(bool(exclude_inactive))}"
     )
+
+
+def _name_column_config():
+    """Left-pin Name when this Streamlit build supports ``pinned``."""
+    try:
+        return st.column_config.TextColumn("Name", pinned=True)
+    except TypeError:
+        return st.column_config.TextColumn("Name")
 
 
 def _automatic_projection_key(frame: pd.DataFrame) -> str:
@@ -2995,6 +3021,10 @@ if view == "Player pool":
     shown = pool_without_games(shown, off_games, showdown=is_showdown)
     computed = collapse_for_editor(automatic, showdown=is_showdown)
     editor_frame = collapse_for_editor(shown, showdown=is_showdown)
+    editor_frame, hidden_inactive = hide_inactive_editor_rows(
+        editor_frame,
+        exclude_inactive=exclude_inactive,
+    )
     pool_signature = str(st.session_state.get("pool_signature") or "pool")
     name_key = f"pool_name_{pool_signature}"
     position_key = f"pool_position_{pool_signature}"
@@ -3035,7 +3065,19 @@ if view == "Player pool":
         positions=list(selected_positions or []),
         games=list(selected_games or []),
     )
-    st.caption(f"Showing {len(visible_players)} of {len(editor_frame)} players.")
+    st.caption(
+        player_pool_count_caption(
+            visible_count=len(visible_players),
+            pool_count=len(editor_frame),
+            hidden_inactive=hidden_inactive,
+            exclude_inactive=exclude_inactive,
+            filters_active=editor_filters_active(
+                name_query=name_query,
+                positions=list(selected_positions or []),
+                games=list(selected_games or []),
+            ),
+        )
+    )
     with st.container(horizontal=True):
         include_shown = st.button("Include shown", key="pool_include_shown")
         remove_shown = st.button("Remove shown", key="pool_remove_shown")
@@ -3090,19 +3132,41 @@ if view == "Player pool":
     if visible_players.empty:
         st.info("No players match these filters.")
         st.stop()
+    show_model_details = st.checkbox(
+        "Show model details",
+        value=False,
+        key="pool_show_model_details",
+        help=(
+            "Show Projection, ownership bands, source, and Delta. "
+            "Leave this off to keep the table on Sleeper and the columns used to build lineups."
+        ),
+    )
     editable = {"Include", "Lock", "Projection", "Ownership %", "Max Exp %"}
     if is_showdown:
         editable.update({"Captain", "Captain %"})
     lock_note = lock_max_exposure_note(pool)
     if lock_note:
         st.warning(lock_note)
+    editor_display = with_pos_team(visible_players)
+    visible_columns = player_pool_editor_columns(
+        showdown=is_showdown,
+        num_lineups=int(lineup_count),
+        show_model_details=bool(show_model_details),
+        available=list(editor_display.columns),
+    )
     edited_players = st.data_editor(
-        visible_players,
+        editor_display,
         width="stretch",
         hide_index=True,
         height=480,
-        disabled=[column for column in editor_frame.columns if column not in editable],
+        column_order=visible_columns,
+        disabled=[column for column in editor_display.columns if column not in editable],
         column_config={
+            "Name": _name_column_config(),
+            POS_TEAM_COLUMN: st.column_config.TextColumn(
+                "Pos/Team",
+                help="Position and team, such as WR · PHI.",
+            ),
             "Include": st.column_config.CheckboxColumn(
                 "Include",
                 help="Uncheck to leave this player out of lineups. On Showdown, both rows are removed.",
@@ -3247,8 +3311,12 @@ if view == "Player pool":
             list(selected_positions or []),
             list(selected_games or []),
             int(st.session_state.get("player_editor_generation", 0)),
+            num_lineups=int(lineup_count),
+            show_model_details=bool(show_model_details),
+            exclude_inactive=exclude_inactive,
         ),
     )
+    edited_players = merge_editor_writeback(visible_players, edited_players)
     st.session_state.player_pool = apply_pool_edits(
         pool,
         edited_players,
