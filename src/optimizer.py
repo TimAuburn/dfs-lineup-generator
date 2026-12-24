@@ -198,6 +198,64 @@ def _position_tokens(value: object) -> set[str]:
     return tokens
 
 
+def _confirmed_quarterback_keys(
+    players: Optional[Sequence[Tuple[str, str]]],
+) -> Optional[set[Tuple[str, str]]]:
+    """Normalized (name, team) keys. ``None`` means the name filter is off."""
+    if players is None:
+        return None
+    return {person_key(name, team, "QB") for name, team in players}
+
+
+def quarterbacks_removed_under_projection_floor(
+    pool: pd.DataFrame,
+    confirmed_quarterbacks: Optional[Sequence[Tuple[str, str]]] = None,
+) -> List[str]:
+    """Quarterbacks the 12.0-point Showdown cutoff removes.
+
+    A quarterback listed in ``confirmed_quarterbacks`` stays eligible even
+    when the weekly projection is under 12.0. A starter-fallback average is
+    also kept. Classic does not use this cutoff.
+    """
+    if pool is None or pool.empty or "Position" not in pool.columns or "Name" not in pool.columns:
+        return []
+    drop = _quarterback_projection_floor_drop_mask(pool, confirmed_quarterbacks)
+    if drop is None or not bool(drop.any()):
+        return []
+    names = pool.loc[drop, "Name"].astype(str).str.strip()
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def _quarterback_projection_floor_drop_mask(
+    pool: pd.DataFrame,
+    confirmed_quarterbacks: Optional[Sequence[Tuple[str, str]]] = None,
+) -> Optional[pd.Series]:
+    """True on Showdown QB rows the 12.0 cutoff removes. ``None`` if the pool cannot be scored."""
+    if pool.empty or "Position" not in pool.columns:
+        return None
+    proj_col = "Projection" if "Projection" in pool.columns else "AvgPointsPerGame"
+    if proj_col not in pool.columns:
+        return None
+    projection = pd.to_numeric(pool[proj_col], errors="coerce")
+    is_qb = pool["Position"].map(lambda value: "QB" in _position_tokens(value))
+    if "StarterFallback" in pool.columns:
+        starter_fallback = pool["StarterFallback"].fillna(False).astype(bool)
+    else:
+        starter_fallback = pd.Series(False, index=pool.index)
+    drop = is_qb & (projection < SHOWDOWN_QB_MIN_PROJECTION) & ~starter_fallback
+    confirmed = _confirmed_quarterback_keys(confirmed_quarterbacks)
+    if confirmed is None or "TeamAbbrev" not in pool.columns:
+        return drop
+    is_confirmed = pd.Series(
+        [
+            person_key(name, team, "QB") in confirmed
+            for name, team in zip(pool["Name"], pool["TeamAbbrev"])
+        ],
+        index=pool.index,
+    )
+    return drop & ~is_confirmed
+
+
 def unique_quarterbacks(df: pd.DataFrame) -> pd.DataFrame:
     """One row per quarterback. Projection is the Sleeper weekly number when present."""
     empty = pd.DataFrame(columns=["Name", "TeamAbbrev", "Projection", "DepthOrder"])
@@ -3189,7 +3247,9 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
     ) -> None:
         """Keep only these (name, team) quarterbacks. ``None`` clears the name filter.
 
-        Quarterbacks under 12.0 points are still removed.
+        A confirmed quarterback stays in the pool even when the weekly
+        projection is under 12.0. The cutoff still removes every other
+        quarterback under that line, on both the CPT and FLEX rows.
         """
         if players is None:
             self.confirmed_quarterbacks = None
@@ -3202,22 +3262,17 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
         """Drop Showdown QBs whose weekly projection is under 12.0.
 
         The check uses Projection, which is the Sleeper number when that player
-        matched, before jitter and before the 1.5x captain boost.
+        matched, before jitter and before the 1.5x captain boost. A quarterback
+        the user confirmed as a starter is never removed by this cutoff, on
+        either the CPT row or the FLEX row. A starter-fallback average under
+        12 is also kept.
         """
-        if pool.empty or "Position" not in pool.columns:
+        drop = _quarterback_projection_floor_drop_mask(
+            pool,
+            getattr(self, "confirmed_quarterbacks", None),
+        )
+        if drop is None:
             return pool
-        proj_col = "Projection" if "Projection" in pool.columns else "AvgPointsPerGame"
-        if proj_col not in pool.columns:
-            return pool
-        projection = pd.to_numeric(pool[proj_col], errors="coerce")
-        is_qb = pool["Position"].map(lambda value: "QB" in _position_tokens(value))
-        if "StarterFallback" in pool.columns:
-            starter_fallback = pool["StarterFallback"].fillna(False).astype(bool)
-        else:
-            starter_fallback = pd.Series(False, index=pool.index)
-        # A confirmed starter with no weekly score keeps a salary-file average
-        # under 12. A real weekly projection under 12 is still removed.
-        drop = is_qb & (projection < SHOWDOWN_QB_MIN_PROJECTION) & ~starter_fallback
         return pool.loc[~drop].copy()
 
     def _players_for_optimize(self) -> List[Player]:
