@@ -50,8 +50,8 @@ CREATE TABLE IF NOT EXISTS player_performance (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     contest_id TEXT REFERENCES slates(contest_id),
     player_name TEXT,
-    position TEXT,
-    team TEXT,
+    position TEXT NOT NULL DEFAULT '',
+    team TEXT NOT NULL DEFAULT '',
     salary INTEGER,
     ownership_pct REAL,
     actual_fpts REAL,
@@ -145,8 +145,8 @@ CREATE TABLE IF NOT EXISTS player_performance (
     id BIGSERIAL PRIMARY KEY,
     contest_id TEXT REFERENCES slates(contest_id),
     player_name TEXT,
-    position TEXT,
-    team TEXT,
+    position TEXT NOT NULL DEFAULT '',
+    team TEXT NOT NULL DEFAULT '',
     salary INTEGER,
     ownership_pct DOUBLE PRECISION,
     actual_fpts DOUBLE PRECISION,
@@ -305,8 +305,8 @@ def _migrate_player_identity(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             contest_id TEXT REFERENCES slates(contest_id),
             player_name TEXT,
-            position TEXT,
-            team TEXT,
+            position TEXT NOT NULL DEFAULT '',
+            team TEXT NOT NULL DEFAULT '',
             salary INTEGER,
             ownership_pct REAL,
             actual_fpts REAL,
@@ -317,7 +317,14 @@ def _migrate_player_identity(conn: sqlite3.Connection) -> None:
         INSERT INTO player_performance (
             contest_id, player_name, position, team, salary, ownership_pct, actual_fpts
         )
-        SELECT contest_id, player_name, position, team, salary, ownership_pct, actual_fpts
+        SELECT
+            contest_id,
+            player_name,
+            COALESCE(position, ''),
+            COALESCE(team, ''),
+            salary,
+            ownership_pct,
+            actual_fpts
         FROM player_performance_old
         """,
         "DROP TABLE player_performance_old",
@@ -332,6 +339,211 @@ def _migrate_player_identity(conn: sqlite3.Connection) -> None:
         raise
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+
+
+_PLAYER_PERFORMANCE_SQLITE_SQL = """
+CREATE TABLE player_performance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    contest_id TEXT REFERENCES slates(contest_id),
+    player_name TEXT,
+    position TEXT NOT NULL DEFAULT '',
+    team TEXT NOT NULL DEFAULT '',
+    salary INTEGER,
+    ownership_pct REAL,
+    actual_fpts REAL,
+    UNIQUE(contest_id, player_name, team, position) ON CONFLICT REPLACE
+)
+"""
+
+_PLAYER_PERFORMANCE_UPSERT_SQL = """
+INSERT INTO player_performance (
+    contest_id, player_name, position, team, salary,
+    ownership_pct, actual_fpts
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(contest_id, player_name, team, position) DO UPDATE SET
+    salary = excluded.salary,
+    ownership_pct = excluded.ownership_pct,
+    actual_fpts = excluded.actual_fpts
+"""
+
+
+def _sqlite_default_is_empty(value: object) -> bool:
+    return str(value or "").strip() in {"''", '""'}
+
+
+def _sqlite_player_performance_keys_ready(conn: sqlite3.Connection) -> bool:
+    """True when team/position are already NOT NULL DEFAULT '' and no NULLs remain."""
+    rows = conn.execute("PRAGMA table_info(player_performance)").fetchall()
+    if not rows:
+        return True
+    by_name = {str(row[1]): row for row in rows}
+    for column in ("team", "position"):
+        info = by_name.get(column)
+        if info is None or int(info[3]) != 1 or not _sqlite_default_is_empty(info[4]):
+            return False
+    leftover = conn.execute(
+        """
+        SELECT 1 FROM player_performance
+        WHERE team IS NULL OR position IS NULL
+        LIMIT 1
+        """
+    ).fetchone()
+    return leftover is None
+
+
+def _migrate_player_performance_keys(conn: sqlite3.Connection) -> None:
+    """Store missing team/position as '' so UNIQUE can reject duplicate imports.
+
+    DraftKings standings omit team, and NULL keys do not collide in SQLite or
+    Postgres UNIQUE constraints. Rebuild a legacy table in one transaction.
+    """
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'player_performance'"
+    ).fetchone()
+    conn.commit()
+    if row is None:
+        return
+    if _sqlite_player_performance_keys_ready(conn):
+        conn.commit()
+        return
+    conn.execute("PRAGMA foreign_keys = OFF")
+    statements = (
+        "ALTER TABLE player_performance RENAME TO player_performance_old",
+        _PLAYER_PERFORMANCE_SQLITE_SQL,
+        """
+        INSERT INTO player_performance (
+            id, contest_id, player_name, position, team, salary, ownership_pct, actual_fpts
+        )
+        SELECT
+            p.id,
+            p.contest_id,
+            p.player_name,
+            COALESCE(p.position, ''),
+            COALESCE(p.team, ''),
+            p.salary,
+            p.ownership_pct,
+            p.actual_fpts
+        FROM player_performance_old AS p
+        INNER JOIN (
+            SELECT MAX(id) AS id
+            FROM player_performance_old
+            GROUP BY
+                contest_id,
+                player_name,
+                COALESCE(team, ''),
+                COALESCE(position, '')
+        ) AS keep ON keep.id = p.id
+        """,
+        "DROP TABLE player_performance_old",
+    )
+    try:
+        conn.execute("BEGIN")
+        for statement in statements:
+            conn.execute(statement)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _mapping_or_tuple(row: Any, key: str, index: int) -> Any:
+    if isinstance(row, Mapping):
+        return row[key]
+    return row[index]
+
+
+def _pg_default_is_empty(value: object) -> bool:
+    text = str(value or "").strip().lower().replace(" ", "")
+    if text.endswith("::text"):
+        text = text[: -len("::text")]
+    return text == "''"
+
+
+def _postgres_player_performance_keys_ready(conn: Any) -> bool:
+    """True when Postgres team/position are already NOT NULL with an empty default."""
+    rows = conn.execute(
+        """
+        SELECT column_name, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'player_performance'
+          AND column_name IN ('team', 'position')
+        """
+    ).fetchall()
+    found: dict[str, Any] = {}
+    for row in rows:
+        found[str(_mapping_or_tuple(row, "column_name", 0))] = row
+    if set(found) != {"team", "position"}:
+        return False
+    for name in ("team", "position"):
+        row = found[name]
+        nullable = str(_mapping_or_tuple(row, "is_nullable", 1) or "").upper()
+        default = _mapping_or_tuple(row, "column_default", 2)
+        if nullable != "NO" or not _pg_default_is_empty(default):
+            return False
+    return True
+
+
+def _migrate_postgres_player_performance_keys(conn: Any) -> None:
+    """Deduplicate NULL team/position keys and enforce NOT NULL DEFAULT ''.
+
+    Production Neon may already be migrated; that path returns immediately.
+    """
+    table = conn.execute(
+        """
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = 'player_performance'
+        """
+    ).fetchone()
+    if table is None:
+        return
+    if _postgres_player_performance_keys_ready(conn):
+        return
+    conn.execute(
+        """
+        DELETE FROM player_performance
+        WHERE id NOT IN (
+            SELECT MAX(id)
+            FROM player_performance
+            GROUP BY
+                contest_id,
+                player_name,
+                COALESCE(team, ''),
+                COALESCE(position, '')
+        )
+        """
+    )
+    conn.execute("UPDATE player_performance SET team = '' WHERE team IS NULL")
+    conn.execute("UPDATE player_performance SET position = '' WHERE position IS NULL")
+    conn.execute(
+        """
+        ALTER TABLE player_performance
+            ALTER COLUMN team SET DEFAULT '',
+            ALTER COLUMN team SET NOT NULL,
+            ALTER COLUMN position SET DEFAULT '',
+            ALTER COLUMN position SET NOT NULL
+        """
+    )
+
+
+def _normalize_player_performance_row(
+    row: Mapping[str, Any],
+    contest_id: Optional[str] = None,
+) -> tuple[str, str, str, str, Any, Any, Any]:
+    """Return a write tuple with non-null stripped key columns."""
+    source_id = contest_id if contest_id is not None else row.get("contest_id")
+    return (
+        str(source_id or "").strip(),
+        str(row.get("player_name") or "").strip(),
+        (row.get("position") or "").strip(),
+        (row.get("team") or "").strip(),
+        row.get("salary"),
+        row.get("ownership_pct"),
+        row.get("actual_fpts"),
+    )
 
 
 def _slate_column_names(conn: sqlite3.Connection) -> list[str]:
@@ -399,6 +611,7 @@ def _connect_sqlite(path: Optional[str | Path] = None) -> sqlite3.Connection:
     conn.execute(_SALARY_SNAPSHOT_INDEX_SQL)
     conn.execute(_OWNERSHIP_PREDICTION_INDEX_SQL)
     _migrate_player_identity(conn)
+    _migrate_player_performance_keys(conn)
     _migrate_slate_archive(conn)
     return conn
 
@@ -446,6 +659,7 @@ def _ensure_postgres_schema(conn: Any) -> None:
     conn.execute(_PG_HASH_INDEX_SQL)
     conn.execute(_SALARY_SNAPSHOT_INDEX_SQL)
     conn.execute(_OWNERSHIP_PREDICTION_INDEX_SQL)
+    _migrate_postgres_player_performance_keys(conn)
     conn.commit()
 
 
@@ -1301,24 +1515,13 @@ def _write_contest(
                 "DELETE FROM contest_standings WHERE contest_id = ?",
                 (contest_id,),
             )
-    player_sql = """
-        INSERT INTO player_performance (
-            contest_id, player_name, position, team, salary,
-            ownership_pct, actual_fpts
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    """
+    player_sql = _PLAYER_PERFORMANCE_UPSERT_SQL
     standing_sql = """
         INSERT INTO contest_standings (
             contest_id, entry_id, entry_name, rank, points, lineup
         ) VALUES (?, ?, ?, ?, ?, ?)
     """
     if isinstance(conn, _PostgresArchive):
-        player_sql += """
-            ON CONFLICT (contest_id, player_name, team, position) DO UPDATE SET
-                salary = excluded.salary,
-                ownership_pct = excluded.ownership_pct,
-                actual_fpts = excluded.actual_fpts
-        """
         standing_sql += """
             ON CONFLICT (contest_id, entry_id) DO UPDATE SET
                 entry_name = excluded.entry_name,
@@ -1328,18 +1531,7 @@ def _write_contest(
         """
     conn.executemany(
         player_sql,
-        [
-            (
-                contest_id,
-                player.get("player_name"),
-                player.get("position"),
-                player.get("team"),
-                player.get("salary"),
-                player.get("ownership_pct"),
-                player.get("actual_fpts"),
-            )
-            for player in players
-        ],
+        [_normalize_player_performance_row(player, contest_id) for player in players],
     )
     if include_standings:
         conn.executemany(
@@ -1569,28 +1761,8 @@ def upsert_archive_rows(
                 )
             elif table == "player_performance":
                 conn.executemany(
-                    """
-                    INSERT INTO player_performance (
-                        contest_id, player_name, position, team, salary,
-                        ownership_pct, actual_fpts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(contest_id, player_name, team, position) DO UPDATE SET
-                        salary = excluded.salary,
-                        ownership_pct = excluded.ownership_pct,
-                        actual_fpts = excluded.actual_fpts
-                    """,
-                    [
-                        (
-                            row.get("contest_id"),
-                            row.get("player_name"),
-                            row.get("position"),
-                            row.get("team"),
-                            row.get("salary"),
-                            row.get("ownership_pct"),
-                            row.get("actual_fpts"),
-                        )
-                        for row in rows
-                    ],
+                    _PLAYER_PERFORMANCE_UPSERT_SQL,
+                    [_normalize_player_performance_row(row) for row in rows],
                 )
             elif table == "salary_snapshots":
                 conn.executemany(
