@@ -107,8 +107,8 @@ from src.showdown_rules import (
 from src.lineup_rules import ConstructionSettings as _ConstructionSettings
 from src.optimizer import (
     DK_SALARY_CAP,
-    SHOWDOWN_QB_MIN_PROJECTION,
     STANDARD_TIER_FLOOR,
+    quarterbacks_removed_under_projection_floor,
     GameScriptBucket,
     validate_standard_tier_floor,
     classic_gpp_rule_check,
@@ -2314,18 +2314,12 @@ with st.sidebar:
                 help=(
                     "Starts with the Sleeper depth-chart QB1 on each team, using that "
                     "player's Sleeper projection. Any quarterback you leave out is excluded. "
-                    "Quarterbacks under 12.0 Sleeper points are removed automatically."
+                    "Quarterbacks under 12.0 Sleeper points are removed automatically, "
+                    "except a quarterback you confirm as a starter."
                 ),
             )
             confirmed_qb_keys = [label_to_key[label] for label in selected_labels]
             left_out = [label for label in labels if label not in set(selected_labels)]
-            under_floor = (
-                qb_table.loc[
-                    qb_table["Projection"] < SHOWDOWN_QB_MIN_PROJECTION, "Name"
-                ]
-                .astype(str)
-                .tolist()
-            )
             if left_out:
                 st.caption("Leaving out " + ", ".join(left_out) + ".")
             fallback_names = []
@@ -2339,11 +2333,14 @@ with st.sidebar:
                     .drop_duplicates()
                     .tolist()
                 )
-            under_floor = [name for name in under_floor if name not in set(fallback_names)]
+            under_floor = quarterbacks_removed_under_projection_floor(
+                loaded_pool,
+                confirmed_qb_keys,
+            )
             if under_floor:
                 st.caption(
                     "Under 12.0 points, removed: "
-                    + ", ".join(dict.fromkeys(under_floor))
+                    + ", ".join(under_floor)
                     + "."
                 )
             if fallback_names:
