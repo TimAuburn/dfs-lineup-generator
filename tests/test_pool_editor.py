@@ -12,11 +12,14 @@ from src.ownership_model import player_pool_export_frame
 from src.player_pool import apply_pool_edits, collapse_for_editor
 from src.pool_editor import (
     POS_TEAM_COLUMN,
+    compact_injury_status,
+    excluded_inactive_players,
     hide_inactive_editor_rows,
     merge_editor_writeback,
     player_pool_count_caption,
     player_pool_editor_columns,
     pos_team_label,
+    with_compact_injury,
     with_pos_team,
 )
 
@@ -29,6 +32,7 @@ def test_cash_default_columns_use_sleeper_for_showdown_and_classic():
     assert showdown == [
         "Name",
         "Pos/Team",
+        "Injury",
         "Salary",
         "Sleeper",
         "Ownership %",
@@ -40,14 +44,15 @@ def test_cash_default_columns_use_sleeper_for_showdown_and_classic():
     assert classic == [
         "Name",
         "Pos/Team",
+        "Injury",
         "Salary",
         "Sleeper",
         "Ownership %",
         "Include",
         "Lock",
     ]
-    assert len(showdown) == 9
-    assert len(classic) == 7
+    assert len(showdown) == 10
+    assert len(classic) == 8
     assert "Projection" not in showdown
     assert "Projection" not in classic
     assert "Max Exp %" not in classic
@@ -60,6 +65,7 @@ def test_multi_entry_columns_add_max_exposure_and_captain_share():
     assert showdown == [
         "Name",
         "Pos/Team",
+        "Injury",
         "Salary",
         "Sleeper",
         "Ownership %",
@@ -73,6 +79,7 @@ def test_multi_entry_columns_add_max_exposure_and_captain_share():
     assert classic == [
         "Name",
         "Pos/Team",
+        "Injury",
         "Salary",
         "Sleeper",
         "Ownership %",
@@ -80,8 +87,8 @@ def test_multi_entry_columns_add_max_exposure_and_captain_share():
         "Lock",
         "Max Exp %",
     ]
-    assert len(showdown) == 11
-    assert len(classic) == 8
+    assert len(showdown) == 12
+    assert len(classic) == 9
 
 
 def test_show_model_details_reveals_diagnostic_columns_that_exist():
@@ -124,6 +131,50 @@ def test_show_model_details_reveals_diagnostic_columns_that_exist():
     )
     assert "Delta" not in missing_delta
     assert "Projection" in missing_delta
+    assert "Injury" not in hidden
+    assert "Injury" not in shown
+
+
+def test_injury_follows_pos_team_and_respects_available_filter():
+    classic_cash = player_pool_editor_columns(showdown=False, num_lineups=1)
+    showdown_cash = player_pool_editor_columns(showdown=True, num_lineups=1)
+    classic_multi = player_pool_editor_columns(showdown=False, num_lineups=20)
+    showdown_multi = player_pool_editor_columns(showdown=True, num_lineups=2)
+    for columns in (classic_cash, showdown_cash, classic_multi, showdown_multi):
+        assert columns[1] == "Pos/Team"
+        assert columns[2] == "Injury"
+    available = [
+        "Name",
+        "Pos/Team",
+        "Salary",
+        "Sleeper",
+        "Ownership %",
+        "Include",
+        "Lock",
+        "CPT Own %",
+        "Captain",
+        "Max Exp %",
+        "Captain %",
+    ]
+    missing_classic = player_pool_editor_columns(
+        showdown=False,
+        num_lineups=1,
+        available=available,
+    )
+    missing_showdown = player_pool_editor_columns(
+        showdown=True,
+        num_lineups=2,
+        available=available,
+    )
+    assert "Injury" not in missing_classic
+    assert "Injury" not in missing_showdown
+    assert missing_classic[:2] == ["Name", "Pos/Team"]
+    with_injury = player_pool_editor_columns(
+        showdown=False,
+        num_lineups=1,
+        available=[*available, "Injury"],
+    )
+    assert with_injury[:3] == ["Name", "Pos/Team", "Injury"]
 
 
 def test_pos_team_label_is_compact_and_read_only_display():
@@ -295,6 +346,136 @@ def test_exclude_inactive_hides_out_ir_and_doubtful_and_include_everyone_restore
     assert list(frame["Include"]) == [True, True, True, True, True]
 
 
+def test_compact_injury_status_is_blank_when_healthy_and_short_when_listed():
+    assert compact_injury_status("") == ""
+    assert compact_injury_status(None) == ""
+    assert compact_injury_status(float("nan")) == ""
+    assert compact_injury_status("OUT") == "OUT"
+    assert compact_injury_status("IR") == "IR"
+    assert compact_injury_status("Doubtful") == "D"
+    assert compact_injury_status("D") == "D"
+    assert compact_injury_status("QUESTIONABLE") == "Q"
+    assert compact_injury_status("Q") == "Q"
+    frame = with_compact_injury(
+        pd.DataFrame(
+            [
+                {"Name": "Healthy", "Injury": ""},
+                {"Name": "Out", "Injury": "OUT"},
+                {"Name": "Questionable", "Injury": "QUESTIONABLE"},
+                {"Name": "Missing", "Injury": pd.NA},
+            ]
+        )
+    )
+    assert list(frame["Injury"]) == ["", "OUT", "Q", ""]
+
+
+def test_excluded_inactive_players_dedupes_showdown_rows_and_sorts_by_team():
+    frame = pd.DataFrame(
+        [
+            {
+                "Name": "Healthy WR",
+                "Position": "WR",
+                "TeamAbbrev": "PHI",
+                "Injury": "",
+                "RosterSlot": "FLEX",
+            },
+            {
+                "Name": "Saquon Barkley",
+                "Position": "RB",
+                "TeamAbbrev": "PHI",
+                "Injury": "OUT",
+                "RosterSlot": "CPT",
+            },
+            {
+                "Name": "Saquon Barkley",
+                "Position": "RB",
+                "TeamAbbrev": "PHI",
+                "Injury": "OUT",
+                "RosterSlot": "FLEX",
+            },
+            {
+                "Name": "Questionable TE",
+                "Position": "TE",
+                "TeamAbbrev": "DAL",
+                "Injury": "Q",
+                "RosterSlot": "FLEX",
+            },
+            {
+                "Name": "CeeDee Lamb",
+                "Position": "WR",
+                "TeamAbbrev": "DAL",
+                "Injury": "Doubtful",
+                "RosterSlot": "CPT",
+            },
+            {
+                "Name": "CeeDee Lamb",
+                "Position": "WR",
+                "TeamAbbrev": "DAL",
+                "Injury": "DOUBTFUL",
+                "RosterSlot": "FLEX",
+            },
+            {
+                "Name": "Will Shipley",
+                "Position": "RB",
+                "TeamAbbrev": "PHI",
+                "Injury": "IR",
+                "RosterSlot": "FLEX",
+            },
+            {
+                "Name": "Dak Prescott",
+                "Position": "QB",
+                "TeamAbbrev": "DAL",
+                "Injury": "D",
+                "RosterSlot": "FLEX",
+            },
+        ]
+    )
+    excluded = excluded_inactive_players(frame)
+    assert [item["name"] for item in excluded] == [
+        "Dak Prescott",
+        "CeeDee Lamb",
+        "Saquon Barkley",
+        "Will Shipley",
+    ]
+    assert [item["label"] for item in excluded] == [
+        "Dak Prescott — QB · DAL (D)",
+        "CeeDee Lamb — WR · DAL (D)",
+        "Saquon Barkley — RB · PHI (OUT)",
+        "Will Shipley — RB · PHI (IR)",
+    ]
+    assert excluded[0]["status"] == "D"
+    assert excluded[1]["position"] == "WR"
+    assert excluded[1]["team"] == "DAL"
+    names = {item["name"] for item in excluded}
+    assert "Healthy WR" not in names
+    assert "Questionable TE" not in names
+    assert excluded_inactive_players(frame.drop(columns=["Injury"])) == []
+    assert excluded_inactive_players(pd.DataFrame()) == []
+
+
+def test_compact_injury_display_does_not_overwrite_stored_status():
+    original = pd.DataFrame(
+        [
+            {
+                "Name": "A.J. Brown",
+                "Position": "WR",
+                "TeamAbbrev": "PHI",
+                "Injury": "QUESTIONABLE",
+                "Include": True,
+                "Lock": False,
+                "Ownership %": 18.0,
+            }
+        ]
+    )
+    displayed = with_compact_injury(with_pos_team(original))
+    assert list(displayed["Injury"]) == ["Q"]
+    edited = displayed.copy()
+    edited.loc[0, "Include"] = False
+    merged = merge_editor_writeback(original, edited)
+    assert list(merged["Injury"]) == ["QUESTIONABLE"]
+    assert bool(merged.loc[0, "Include"]) is False
+
+
 def test_pool_count_caption_reports_hidden_injuries_and_filters():
     assert (
         player_pool_count_caption(
@@ -421,8 +602,27 @@ def _classic_injury_pool() -> pd.DataFrame:
                 "Injury": "IR",
                 "Game Info": game,
             },
+            {
+                "ID": "4",
+                "Name": "DeVonta Smith",
+                "Position": "WR",
+                "TeamAbbrev": "PHI",
+                "Salary": 6500,
+                "AvgPointsPerGame": 14.0,
+                "Projection": 14.0,
+                "Sleeper": 14.0,
+                "Injury": "QUESTIONABLE",
+                "Game Info": game,
+            },
         ]
     )
+
+
+def _excluded_expander(at):
+    matches = [
+        item for item in at.expander if str(item.label).startswith("Excluded players")
+    ]
+    return matches
 
 
 def test_player_pool_page_hides_injured_rows_and_keeps_cash_columns():
@@ -442,12 +642,26 @@ def test_player_pool_page_hides_injured_rows_and_keeps_cash_columns():
     at.run(timeout=90)
     assert not at.exception, at.exception
     captions = " ".join(item.value for item in at.caption)
-    assert "Showing 1 active player (2 OUT/IR/Doubtful hidden)" in captions
+    assert "Showing 2 active players (2 OUT/IR/Doubtful hidden)" in captions
+    assert "Leaving out 2: Saquon Barkley, Will Shipley" in captions
+    expander = _excluded_expander(at)
+    assert len(expander) == 1
+    assert expander[0].label == "Excluded players (2)"
+    assert expander[0].proto.expanded is False
+    excluded_labels = [item.value for item in expander[0].caption]
+    assert excluded_labels == [
+        "Saquon Barkley — RB · PHI (OUT)",
+        "Will Shipley — RB · PHI (IR)",
+    ]
     editor = _player_editor(at)
-    assert list(editor.value["Name"]) == ["A.J. Brown"]
+    assert set(editor.value["Name"]) == {"A.J. Brown", "DeVonta Smith"}
+    visible_status = dict(zip(editor.value["Name"], editor.value["Injury"].fillna("")))
+    assert visible_status["A.J. Brown"] == ""
+    assert visible_status["DeVonta Smith"] == "Q"
     assert list(editor.proto.column_order) == [
         "Name",
         "Pos/Team",
+        "Injury",
         "Salary",
         "Sleeper",
         "Ownership %",
@@ -456,18 +670,37 @@ def test_player_pool_page_hides_injured_rows_and_keeps_cash_columns():
     ]
     assert "Show model details" in [item.label for item in at.checkbox]
     stored = at.session_state["player_pool"]
-    assert set(stored["Name"]) == {"A.J. Brown", "Saquon Barkley", "Will Shipley"}
+    assert set(stored["Name"]) == {
+        "A.J. Brown",
+        "Saquon Barkley",
+        "Will Shipley",
+        "DeVonta Smith",
+    }
     assert bool(stored.loc[stored["Name"].eq("Saquon Barkley"), "Include"].iloc[0]) is True
+    assert stored.loc[stored["Name"].eq("DeVonta Smith"), "Injury"].iloc[0] == "QUESTIONABLE"
 
     at.session_state["injury_choice"] = "include"
     at.run(timeout=90)
     assert not at.exception, at.exception
     editor = _player_editor(at)
-    assert set(editor.value["Name"]) == {"A.J. Brown", "Saquon Barkley", "Will Shipley"}
+    assert set(editor.value["Name"]) == {
+        "A.J. Brown",
+        "Saquon Barkley",
+        "Will Shipley",
+        "DeVonta Smith",
+    }
+    restored_status = dict(zip(editor.value["Name"], editor.value["Injury"].fillna("")))
+    assert restored_status["A.J. Brown"] == ""
+    assert restored_status["Saquon Barkley"] == "OUT"
+    assert restored_status["Will Shipley"] == "IR"
+    assert restored_status["DeVonta Smith"] == "Q"
+    assert _excluded_expander(at) == []
     captions = " ".join(item.value for item in at.caption)
-    assert "Showing 3 of 3 players." in captions
+    assert "Showing 4 of 4 players." in captions
     stored = at.session_state["player_pool"]
     assert bool(stored.loc[stored["Name"].eq("Saquon Barkley"), "Include"].iloc[0]) is True
+    assert stored.loc[stored["Name"].eq("Saquon Barkley"), "Injury"].iloc[0] == "OUT"
+    assert stored.loc[stored["Name"].eq("DeVonta Smith"), "Injury"].iloc[0] == "QUESTIONABLE"
     assert POS_TEAM_COLUMN not in stored.columns
 
     details = next(item for item in at.checkbox if item.label == "Show model details")

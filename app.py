@@ -174,10 +174,12 @@ from src.player_pool import (
 from src.pool_editor import (
     POS_TEAM_COLUMN,
     editor_filters_active,
+    excluded_inactive_players,
     hide_inactive_editor_rows,
     merge_editor_writeback,
     player_pool_count_caption,
     player_pool_editor_columns,
+    with_compact_injury,
     with_pos_team,
 )
 from src.sleeper import (
@@ -2294,16 +2296,21 @@ with st.sidebar:
     )
     exclude_inactive = injury_choice == "exclude"
     loaded_pool = st.session_state.player_pool
+    excluded_players = (
+        excluded_inactive_players(loaded_pool) if loaded_pool is not None else []
+    )
     if loaded_pool is not None and "Injury" in loaded_pool.columns:
-        inactive_names = (
-            loaded_pool.loc[loaded_pool["Injury"].map(is_inactive_injury), "Name"]
-            .astype(str)
-            .drop_duplicates()
-        )
-        if exclude_inactive and len(inactive_names):
-            preview = ", ".join(inactive_names.head(4))
+        if exclude_inactive and excluded_players:
+            inactive_names = [item["name"] for item in excluded_players]
+            preview = ", ".join(inactive_names[:4])
             extra = f" +{len(inactive_names) - 4}" if len(inactive_names) > 4 else ""
             st.caption(f"Leaving out {len(inactive_names)}: {preview}{extra}")
+            with st.expander(
+                f"Excluded players ({len(excluded_players)})",
+                expanded=False,
+            ):
+                for item in excluded_players:
+                    st.caption(item["label"])
         elif exclude_inactive:
             st.caption("No OUT, IR, or Doubtful players in this pool.")
 
@@ -3144,7 +3151,7 @@ if view == "Player pool":
     lock_note = lock_max_exposure_note(pool)
     if lock_note:
         st.warning(lock_note)
-    editor_display = with_pos_team(visible_players)
+    editor_display = with_compact_injury(with_pos_team(visible_players))
     visible_columns = player_pool_editor_columns(
         showdown=is_showdown,
         num_lineups=int(lineup_count),
@@ -3163,6 +3170,11 @@ if view == "Player pool":
             POS_TEAM_COLUMN: st.column_config.TextColumn(
                 "Pos/Team",
                 help="Position and team, such as WR · PHI.",
+            ),
+            "Injury": st.column_config.TextColumn(
+                "Status",
+                width="small",
+                help="Injury status (OUT, IR, D, Q); blank when healthy.",
             ),
             "Include": st.column_config.CheckboxColumn(
                 "Include",
