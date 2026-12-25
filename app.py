@@ -9,7 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import pandas as pd
 import streamlit as st
@@ -208,6 +208,21 @@ from src.weather import (
     weather_adjustment_labels,
 )
 from src.cash_rules import pass_catcher_rule_label, qb_rb_rule_label
+from src.player_groups import (
+    NO_SAME_TEAM_RBS_LABEL,
+    PLAYER_GROUPS_LABEL,
+    RULE_KIND_LABELS,
+    RULE_KINDS,
+    active_rule_summaries,
+    make_rule,
+    player_choices,
+    pool_people,
+    rule_to_dict,
+    rules_for_slate,
+    rules_from_session,
+    validate_player_groups,
+    with_enabled,
+)
 from src.presets import (
     ContestFormat,
     ContestPreset,
@@ -1210,6 +1225,148 @@ def _showdown_rule_controls(
     return overrides, changed
 
 
+def _player_groups_state_key(
+    contest_format: ContestFormat,
+    pool_signature: str,
+) -> str:
+    """Scope stored rules to this format and slate so they cannot leak."""
+    signature = str(pool_signature or "none")
+    return f"player_groups_{contest_format.value}_{signature}"
+
+
+def _current_player_group_rules(
+    contest_format: ContestFormat,
+    pool: pd.DataFrame | None,
+) -> tuple:
+    key = _player_groups_state_key(
+        contest_format,
+        str(st.session_state.get("pool_signature") or ""),
+    )
+    stored = rules_from_session(st.session_state.get(key) or ())
+    return rules_for_slate(stored, pool)
+
+
+def _store_player_group_rules(
+    contest_format: ContestFormat,
+    rules: Sequence,
+) -> None:
+    key = _player_groups_state_key(
+        contest_format,
+        str(st.session_state.get("pool_signature") or ""),
+    )
+    st.session_state[key] = [rule_to_dict(rule) for rule in rules]
+
+
+def _render_player_groups(
+    contest_format: ContestFormat,
+    pool: pd.DataFrame | None,
+) -> tuple:
+    """Sidebar builder. Returns the rules that belong on the current slate."""
+    st.markdown("### Player Groups")
+    st.caption(
+        "Limit how named players share a lineup. On Showdown a player counts "
+        "once whether they land at CPT or FLEX."
+    )
+    if pool is None or pool.empty:
+        st.caption("Upload a salary file to pick players for a group rule.")
+        return ()
+
+    scope = _player_groups_state_key(
+        contest_format,
+        str(st.session_state.get("pool_signature") or ""),
+    )
+    stored = list(
+        rules_from_session(st.session_state.get(scope) or ())
+    )
+    rules = list(rules_for_slate(stored, pool))
+    choices = player_choices(pool)
+    labels = {player.label: player for player in choices}
+    options = list(labels)
+
+    kind_labels = [RULE_KIND_LABELS[kind] for kind in RULE_KINDS]
+    kind_label = st.selectbox(
+        "Rule type",
+        options=kind_labels,
+        key=f"{scope}_kind",
+    )
+    kind = next(key for key, label in RULE_KIND_LABELS.items() if label == kind_label)
+    count = st.number_input(
+        "N",
+        min_value=0,
+        max_value=9 if contest_format is ContestFormat.CLASSIC else 6,
+        value=1,
+        step=1,
+        key=f"{scope}_n",
+    )
+    trigger = None
+    if kind in {"if_at_least", "if_at_most"}:
+        trigger_label = st.selectbox(
+            "Trigger player",
+            options=options,
+            key=f"{scope}_trigger",
+        )
+        trigger = labels.get(trigger_label)
+        group_label = "Target players"
+    else:
+        group_label = "Players"
+    selected_labels = st.multiselect(
+        group_label,
+        options=options,
+        key=f"{scope}_players",
+        help="Search by name. Each option is Name (Pos · Team).",
+    )
+    if st.button("Add rule", key=f"{scope}_add"):
+        try:
+            added = make_rule(
+                kind,
+                int(count),
+                [labels[label] for label in selected_labels if label in labels],
+                trigger=trigger,
+            )
+            stored.append(added)
+            _store_player_group_rules(contest_format, stored)
+            st.rerun()
+        except ValueError as exc:
+            st.error(str(exc))
+
+    if not rules:
+        st.caption("No Player Group rules yet.")
+    for index, rule in enumerate(rules):
+        cols = st.columns([0.18, 0.62, 0.20])
+        enabled = cols[0].checkbox(
+            "On",
+            value=bool(rule.enabled),
+            key=f"{scope}_on_{rule.rule_id}",
+            label_visibility="collapsed",
+        )
+        cols[1].caption(rule.summary)
+        remove = cols[2].button("Remove", key=f"{scope}_rm_{rule.rule_id}")
+        if remove:
+            stored = [item for item in stored if item.rule_id != rule.rule_id]
+            _store_player_group_rules(contest_format, stored)
+            st.rerun()
+        if bool(enabled) != bool(rule.enabled):
+            stored = [
+                with_enabled(item, bool(enabled)) if item.rule_id == rule.rule_id else item
+                for item in stored
+            ]
+            rules[index] = with_enabled(rule, bool(enabled))
+            _store_player_group_rules(contest_format, stored)
+            st.rerun()
+
+    report = validate_player_groups(
+        rules,
+        pool,
+        locked_ids=locked_player_ids(pool, showdown=contest_format is ContestFormat.SHOWDOWN),
+        slate_keys={person.ref.key for person in pool_people(pool)},
+    )
+    for message in report.errors:
+        st.error(message)
+    for message in report.ignored:
+        st.caption(message)
+    return tuple(rules)
+
+
 def _collect_strategy_overrides(
     contest_format: ContestFormat,
     preset: ContestPreset,
@@ -1324,6 +1481,16 @@ def _collect_strategy_overrides(
             value=preset_cfg.exclude_vs_dst,
             key=_preset_key(preset, "exclude_vs_dst"),
         )
+        no_same_team_rbs = st.checkbox(
+            NO_SAME_TEAM_RBS_LABEL,
+            value=False,
+            key=_preset_key(preset, "no_same_team_rbs"),
+            help=(
+                "On: a Classic lineup can roster at most one running back from "
+                "each team, including a back used at FLEX. Off leaves the "
+                "previous Classic solve unchanged."
+            ),
+        )
         flex_labels = [label for label, _positions in FLEX_POSITION_LABELS]
         preset_flex = flex_position_label(preset_cfg.flex_positions)
         flex_choice = st.radio(
@@ -1343,6 +1510,7 @@ def _collect_strategy_overrides(
             enable_bring_back=bool(enable_bring_back),
             bring_back_position=str(bring_back_position),
             exclude_vs_dst=bool(exclude_vs_dst),
+            no_same_team_rbs=bool(no_same_team_rbs),
         )
         if flex_choice is not None:
             overrides["flex_positions"] = flex_positions_for_label(str(flex_choice))
@@ -1364,6 +1532,8 @@ def _collect_strategy_overrides(
             changed.append("Bring-back position")
         if bool(exclude_vs_dst) != preset_cfg.exclude_vs_dst:
             changed.append("Exclude vs DST")
+        if bool(no_same_team_rbs):
+            changed.append(NO_SAME_TEAM_RBS_LABEL)
         if flex_choice is not None and str(flex_choice) != flex_position_label(
             preset_cfg.flex_positions
         ):
@@ -1809,6 +1979,10 @@ def _apply_strategy_overrides(optimizer: Any, overrides: Dict[str, Any]) -> None
         )
     if "exclude_vs_dst" in overrides:
         optimizer.exclude_vs_dst = overrides["exclude_vs_dst"]
+    if hasattr(optimizer, "no_same_team_rbs"):
+        optimizer.no_same_team_rbs = bool(overrides.get("no_same_team_rbs", False))
+    if hasattr(optimizer, "set_player_groups"):
+        optimizer.set_player_groups(overrides.get("player_groups") or ())
     if "flex_positions" in overrides and hasattr(optimizer, "flex_positions"):
         optimizer.flex_positions = overrides["flex_positions"]
     if "max_tes" in overrides and hasattr(optimizer, "max_tes"):
@@ -2416,6 +2590,14 @@ with st.sidebar:
             )
         )
 
+    player_group_rules = _render_player_groups(
+        contest_format,
+        st.session_state.get("player_pool"),
+    )
+    strategy_overrides["player_groups"] = player_group_rules
+    if active_rule_summaries(player_group_rules):
+        strategy_changed.append(PLAYER_GROUPS_LABEL)
+
     st.markdown("### Salary settings")
     enable_tiered_salary = st.toggle(
         "Enable Tiered Salary Distribution",
@@ -2765,6 +2947,22 @@ extra_setting_rows.append(
         "Inactive players",
         "Excluded",
         "Excluded" if exclude_inactive else "Included",
+    )
+)
+if contest_format is ContestFormat.CLASSIC:
+    extra_setting_rows.append(
+        (
+            NO_SAME_TEAM_RBS_LABEL,
+            "Off",
+            "On" if strategy_overrides.get("no_same_team_rbs") else "Off",
+        )
+    )
+group_summaries = active_rule_summaries(strategy_overrides.get("player_groups") or ())
+extra_setting_rows.append(
+    (
+        PLAYER_GROUPS_LABEL,
+        "None",
+        "; ".join(group_summaries) if group_summaries else "None",
     )
 )
 vegas_on = bool(strategy_overrides.get("apply_vegas_adjustments", True))
@@ -3497,6 +3695,13 @@ with st.container(border=True):
         st.caption(pass_catcher_rule_label(bool(actual_cfg.strict_pass_catcher_cap)))
     if actual_cfg.ban_same_team_qb_rb:
         st.caption(qb_rb_rule_label())
+    if strategy_overrides.get("no_same_team_rbs"):
+        st.caption(f"{NO_SAME_TEAM_RBS_LABEL}: On")
+    group_summaries = active_rule_summaries(strategy_overrides.get("player_groups") or ())
+    if group_summaries:
+        st.caption("Active Player Group rules: " + "; ".join(group_summaries))
+    else:
+        st.caption("Active Player Group rules: none")
     st.caption(settings_note)
     if low_scoring_game:
         if strategy_overrides.get("ban_k_dst_captain"):
@@ -3536,6 +3741,19 @@ if generate:
         st.session_state.lineups = []
         st.session_state.generated_run = None
         st.error(" ".join(blockers))
+        _paint_exports()
+        st.stop()
+    slate_pool = pool_without_games(pool, disabled_games, showdown=is_showdown)
+    group_report = validate_player_groups(
+        strategy_overrides.get("player_groups") or (),
+        slate_pool,
+        locked_ids=locked_ids,
+        slate_keys={person.ref.key for person in pool_people(slate_pool)},
+    )
+    if group_report.errors:
+        st.session_state.lineups = []
+        st.session_state.generated_run = None
+        st.error(" ".join(group_report.errors))
         _paint_exports()
         st.stop()
     sleeper_summary = st.session_state.sleeper_summary

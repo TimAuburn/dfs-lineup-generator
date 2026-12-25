@@ -56,6 +56,14 @@ from .lineup_rules import (
 )
 from .names import player_person_key
 from .parser import drop_inactive_players, is_inactive_injury, parse_dk_csv
+from .player_groups import (
+    PlayerGroupRule,
+    active_rules,
+    infeasible_group_message,
+    install_no_same_team_rbs,
+    install_player_group_rules,
+    validate_player_groups,
+)
 from .portfolio import (
     PortfolioIdentityRule,
     PortfolioMinExposureRule,
@@ -1079,6 +1087,39 @@ class BaseNFLOptimizer:
         self.last_lock_exposure_note: Optional[str] = None
         # Capacity attribution turns per-player Max Exp % off with the global cap.
         self._ignore_player_max_exposure: bool = False
+        # Empty / off leaves every seed-42 solve on the previous model.
+        self.player_groups: tuple[PlayerGroupRule, ...] = ()
+        self.no_same_team_rbs: bool = False
+
+    def set_player_groups(self, rules: Optional[Sequence[PlayerGroupRule]]) -> None:
+        """Replace the player-group rules. Empty clears them."""
+        self.player_groups = tuple(rules or ())
+
+    def _apply_player_groups(self, optimizer) -> None:
+        """Cap named player groups inside the solve. Projections are not edited."""
+        install_player_group_rules(optimizer, self.player_groups)
+
+    def _player_group_block_message(self) -> Optional[str]:
+        """Pre-solve conflict text, or None when the active groups can still run."""
+        rules = active_rules(self.player_groups)
+        if not rules and not bool(getattr(self, "no_same_team_rbs", False)):
+            return None
+        pool = self._player_df
+        report = validate_player_groups(
+            rules,
+            pool,
+            locked_ids=self.locked_player_ids,
+        )
+        if report.errors:
+            return " ".join(report.errors)
+        return None
+
+    def _player_group_infeasible_message(self) -> Optional[str]:
+        rules = active_rules(self.player_groups)
+        no_same = bool(getattr(self, "no_same_team_rbs", False))
+        if not rules and not no_same:
+            return None
+        return infeasible_group_message(rules, no_same_team_rbs=no_same)
 
     def set_locked_players(self, player_ids: Optional[Sequence[str]]) -> None:
         """Force these player IDs into the lineup. Empty clears the locks."""
@@ -2662,7 +2703,13 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
         )
         self._apply_pass_catcher_cap(optimizer)
         self._apply_same_team_qb_rb(optimizer)
+        self._apply_player_groups(optimizer)
+        self._apply_no_same_team_rbs(optimizer)
         return optimizer
+
+    def _apply_no_same_team_rbs(self, optimizer) -> None:
+        """Classic: at most one running back from each team. Off adds nothing."""
+        install_no_same_team_rbs(optimizer, bool(self.no_same_team_rbs))
 
     def _apply_pass_catcher_cap(self, optimizer) -> None:
         """Cap same-team WR/TE inside the solve. Projections are not edited."""
@@ -2922,6 +2969,11 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
             if not any("QB" in _player_positions(player) for player in players):
                 label = game_script or "@".join(quarterback_teams)
                 raise RuntimeError(f"No quarterbacks left for {label}.")
+        blocked = self._player_group_block_message()
+        if blocked:
+            if getattr(self, "_capacity_probe", False):
+                return []
+            raise RuntimeError(blocked)
         optimizer = self._build_optimizer(players)
         try:
             raw_lineups = self._consume_lineups(optimizer, count, players, prior)
@@ -2936,6 +2988,8 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
                 return []
             elif self._inside_portfolio:
                 raw_lineups = []
+            elif self._player_group_infeasible_message():
+                raise RuntimeError(self._player_group_infeasible_message()) from exc
             elif not bool(getattr(self, "relax_construction", True)):
                 # Strict mode keeps every construction rule. Name the shortfall
                 # instead of dropping primary stack or favorite RB+DST.
@@ -2959,11 +3013,17 @@ class NFLClassicOptimizer(BaseNFLOptimizer):
                 self.last_shortfall = self.explain_lineup_shortfall([], count)
                 self._attribute_pass_catcher_shortfall(players, [], count)
                 self._attribute_same_team_qb_rb_shortfall(players, [], count)
+                group_message = self._player_group_infeasible_message()
+                if group_message:
+                    raise RuntimeError(group_message) from exc
                 raise RuntimeError(self._limit_failure_message()) from exc
             else:
                 self._finalize_construction_report([])
                 self._attribute_pass_catcher_shortfall(players, [], count)
                 self._attribute_same_team_qb_rb_shortfall(players, [], count)
+                group_message = self._player_group_infeasible_message()
+                if group_message:
+                    raise RuntimeError(group_message) from exc
                 message = "" if self.last_shortfall is None else (self.last_shortfall.message or "")
                 named = (
                     pass_catcher_cause(self.strict_pass_catcher_cap),
@@ -4198,6 +4258,7 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
         self._apply_dst_limit(optimizer, players)
         self._apply_dst_negative_correlation(optimizer, players)
         self._apply_ownership_cap(optimizer)
+        self._apply_player_groups(optimizer)
         return optimizer
 
     def generate_lineups(self, n: Optional[int] = None) -> List[pd.DataFrame]:
@@ -4217,6 +4278,11 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
             if getattr(self, "_capacity_probe", False):
                 return []
             raise RuntimeError(message)
+        blocked = self._player_group_block_message()
+        if blocked:
+            if getattr(self, "_capacity_probe", False):
+                return []
+            raise RuntimeError(blocked)
         players = self._players_for_optimize()
         try:
             if self.require_starting_core:
@@ -4247,6 +4313,9 @@ class NFLShowdownOptimizer(BaseNFLOptimizer):
                 raise RuntimeError(
                     self._remember_rule_shortfall(count, 0, split_cause, diagnostic)
                 ) from exc
+            group_message = self._player_group_infeasible_message()
+            if group_message:
+                raise RuntimeError(group_message) from exc
             if self._limits_configured():
                 self._finalize_min_report([], count)
                 self.last_shortfall = self.explain_lineup_shortfall([], count)
