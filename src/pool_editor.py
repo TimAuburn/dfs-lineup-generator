@@ -11,11 +11,32 @@ from typing import Iterable
 
 import pandas as pd
 
-from .parser import is_inactive_injury
+from .parser import canon_injury_status, is_inactive_injury
 from .player_pool import person_key
 
 POS_TEAM_COLUMN = "Pos/Team"
+INJURY_COLUMN = "Injury"
 DISPLAY_ONLY_COLUMNS = (POS_TEAM_COLUMN,)
+_COMPACT_INJURY = {
+    "OUT": "OUT",
+    "IR": "IR",
+    "DOUBTFUL": "D",
+    "QUESTIONABLE": "Q",
+    "PROBABLE": "P",
+    "PUP": "PUP",
+    "SUS": "SUS",
+    "NA": "NA",
+}
+_POSITION_SORT = {
+    "QB": 0,
+    "RB": 1,
+    "WR": 2,
+    "TE": 3,
+    "FLEX": 4,
+    "DST": 5,
+    "DEF": 5,
+    "K": 6,
+}
 EDITABLE_EDITOR_COLUMNS = (
     "Include",
     "Captain",
@@ -71,9 +92,10 @@ def player_pool_editor_columns(
 
     Cash / one lineup uses Sleeper instead of Projection. Multi-entry adds
     Max Exp % (and Captain % on Showdown). Model details appends diagnostic
-    columns that exist on the frame.
+    columns that exist on the frame. ``Injury`` sits after ``Pos/Team`` when
+    the frame has that column.
     """
-    columns = ["Name", POS_TEAM_COLUMN, "Salary", "Sleeper", "Ownership %"]
+    columns = ["Name", POS_TEAM_COLUMN, INJURY_COLUMN, "Salary", "Sleeper", "Ownership %"]
     if showdown:
         columns.append("CPT Own %")
     columns.append("Include")
@@ -112,6 +134,95 @@ def hide_inactive_editor_rows(
     if not hidden:
         return frame.copy(), 0
     return frame.loc[~inactive].copy(), hidden
+
+
+def compact_injury_status(status: object) -> str:
+    """Compact Status label: ``OUT``, ``IR``, ``D``, ``Q``, or blank when healthy."""
+    raw = _clean_text(status)
+    if not raw:
+        return ""
+    canon = canon_injury_status(raw)
+    if not canon:
+        return raw.upper()
+    return _COMPACT_INJURY.get(canon, canon)
+
+
+def with_compact_injury(frame: pd.DataFrame) -> pd.DataFrame:
+    """Copy ``frame`` and rewrite ``Injury`` to compact Status labels.
+
+    The stored salary pool keeps canonical statuses such as ``QUESTIONABLE``.
+    Display-only compact labels stay off write-back because ``Injury`` is not
+    an editable editor column.
+    """
+    if frame is None:
+        return pd.DataFrame()
+    updated = frame.copy()
+    if updated.empty or INJURY_COLUMN not in updated.columns:
+        return updated
+    updated[INJURY_COLUMN] = [
+        compact_injury_status(value) for value in updated[INJURY_COLUMN]
+    ]
+    return updated
+
+
+def excluded_player_label(
+    name: object,
+    position: object,
+    team: object,
+    status: object,
+) -> str:
+    """``Saquon Barkley — RB · PHI (OUT)`` style label for the excluded list."""
+    player = _clean_text(name) or "Unknown"
+    identity = pos_team_label(position, team)
+    compact = compact_injury_status(status)
+    if identity and compact:
+        return f"{player} — {identity} ({compact})"
+    if identity:
+        return f"{player} — {identity}"
+    if compact:
+        return f"{player} ({compact})"
+    return player
+
+
+def excluded_inactive_players(frame: pd.DataFrame) -> list[dict[str, str]]:
+    """Unique OUT/IR/Doubtful players, sorted by team, position, then name.
+
+    Showdown CPT and FLEX rows for the same person appear once. Healthy and
+    Questionable players are omitted. Each item has ``name``, ``position``,
+    ``team``, ``status``, and a display ``label``.
+    """
+    if frame is None or frame.empty or INJURY_COLUMN not in frame.columns:
+        return []
+    seen: set[tuple[str, str]] = set()
+    rows: list[dict[str, str]] = []
+    for _, row in frame.iterrows():
+        if not is_inactive_injury(row.get(INJURY_COLUMN)):
+            continue
+        name = _clean_text(row.get("Name"))
+        team = _clean_text(row.get("TeamAbbrev")).upper()
+        position = _clean_text(row.get("Position"))
+        key = person_key(name, team, position)
+        if key in seen:
+            continue
+        seen.add(key)
+        status = compact_injury_status(row.get(INJURY_COLUMN))
+        rows.append(
+            {
+                "name": name,
+                "position": position,
+                "team": team,
+                "status": status,
+                "label": excluded_player_label(name, position, team, status),
+            }
+        )
+    rows.sort(
+        key=lambda item: (
+            item["team"],
+            _POSITION_SORT.get(item["position"].upper(), 99),
+            item["name"].casefold(),
+        )
+    )
+    return rows
 
 
 def player_pool_count_caption(
