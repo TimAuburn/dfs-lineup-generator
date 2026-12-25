@@ -118,7 +118,9 @@ class PresetConfig:
     tiered_salary: bool = False
     tiered_leave_ratio: float = 0.40
     tiered_discount_floor: int = 48_000
-    tiered_discount_cap: int = 49_500
+    # Discount ceiling is derived as standard_tier_floor - 100. Large-Field GPP
+    # keeps $49,700 because its standard floor is $49,800.
+    tiered_discount_cap: int = 49_700
     # Showdown-specific
     min_salary_cap: Optional[int] = None
     max_salary_cap: Optional[int] = None
@@ -807,13 +809,19 @@ def _construction_summary_rows(config: PresetConfig) -> List[Tuple[str, str]]:
 def _tiered_salary_label(config: PresetConfig) -> str:
     if not config.tiered_salary:
         return "Off"
+    from .optimizer import derive_tiered_salary_ranges
+
     total = int(config.default_lineup_count)
     standard_n = int(round((1.0 - float(config.tiered_leave_ratio)) * total))
     standard_n = max(0, min(total, standard_n))
     discount_n = total - standard_n
+    ranges = derive_tiered_salary_ranges(
+        int(config.standard_tier_floor),
+        int(config.tiered_discount_floor),
+    )
     return (
-        f"{standard_n} at ${int(config.standard_tier_floor):,}–$50,000; "
-        f"{discount_n} at ${int(config.tiered_discount_floor):,}–${int(config.tiered_discount_cap):,}"
+        f"{standard_n} at ${ranges.standard_min:,}–${ranges.standard_max:,}; "
+        f"{discount_n} at ${ranges.discount_min:,}–${ranges.discount_max:,}"
     )
 
 

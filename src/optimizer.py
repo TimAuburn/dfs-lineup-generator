@@ -107,6 +107,10 @@ from .showdown_order import order_showdown_roster
 DK_SALARY_CAP = 50_000
 # Full-cap tier in portfolio salary diversification (leave at most $200).
 STANDARD_TIER_FLOOR = 49_800
+# Sidebar salary inputs move in $100 steps. The discount tier sits $100 under
+# the standard minimum so the two windows never overlap.
+TIERED_SALARY_STEP = 100
+TIERED_SALARY_INPUT_MIN = 40_000
 CLASSIC_ROSTER_SLOTS = ("QB", "RB", "RB", "WR", "WR", "WR", "TE", "FLEX", "DST")
 SHOWDOWN_ROSTER_SLOTS = ("CPT", "FLEX", "FLEX", "FLEX", "FLEX", "FLEX")
 # Backward-compatible alias used by the UI / older imports.
@@ -563,6 +567,117 @@ def validate_standard_tier_floor(
             f"${standard_cap:,}"
         )
     return floor
+
+
+@dataclass(frozen=True)
+class TieredSalaryRanges:
+    """Spend windows derived from the two tiered-salary inputs."""
+
+    standard_min: int
+    standard_max: int
+    discount_min: int
+    discount_max: int
+
+
+def derive_tiered_salary_ranges(
+    standard_min: int,
+    discount_min: int,
+    *,
+    salary_cap: int = DK_SALARY_CAP,
+    input_min: int = TIERED_SALARY_INPUT_MIN,
+    step: int = TIERED_SALARY_STEP,
+) -> TieredSalaryRanges:
+    """Turn standard/discount minimums into legal, non-overlapping spend windows.
+
+    Standard lineups spend ``[standard_min, salary_cap]``. Discount lineups
+    spend ``[discount_min, standard_min - step]``. Values outside the salary
+    bounds are clamped so ``discount_min`` can never exceed the discount
+    ceiling, including when a caller passes ``discount_min > standard_min``.
+    """
+    salary_cap = int(salary_cap)
+    input_min = int(input_min)
+    step = max(1, int(step))
+    standard_min = min(max(int(standard_min), input_min), salary_cap)
+    discount_max = standard_min - step
+    # Keep the discount ceiling inside the same input bounds as the widgets.
+    discount_max = min(max(discount_max, input_min), salary_cap)
+    discount_min = min(max(int(discount_min), input_min), discount_max)
+    return TieredSalaryRanges(
+        standard_min=standard_min,
+        standard_max=salary_cap,
+        discount_min=discount_min,
+        discount_max=discount_max,
+    )
+
+
+def clamp_discount_salary_window(
+    discount_floor: int,
+    discount_cap: int,
+    *,
+    salary_cap: int = DK_SALARY_CAP,
+) -> Tuple[int, int]:
+    """Keep a discount window legal when a caller still passes an explicit cap."""
+    salary_cap = int(salary_cap)
+    discount_cap = min(int(discount_cap), salary_cap)
+    discount_floor = min(int(discount_floor), discount_cap)
+    return discount_floor, discount_cap
+
+
+def resolve_tiered_salary_windows(
+    standard_floor: int,
+    discount_floor: int,
+    discount_cap: int,
+    *,
+    standard_cap: int = DK_SALARY_CAP,
+) -> Tuple[int, int, int]:
+    """Return ``(standard_floor, discount_floor, discount_cap)`` with min ≤ max.
+
+    Explicit discount caps from older callers stay in place. A discount floor
+    above ``standard_floor - 100`` is pulled back onto the derived discount
+    ceiling so the solver never sees ``Min salary greater than max budget``.
+    """
+    standard_cap = int(standard_cap)
+    standard_floor = validate_standard_tier_floor(standard_floor, standard_cap)
+    discount_floor, discount_cap = clamp_discount_salary_window(
+        discount_floor,
+        discount_cap,
+        salary_cap=standard_cap,
+    )
+    if int(discount_floor) > int(standard_floor) - TIERED_SALARY_STEP:
+        derived = derive_tiered_salary_ranges(
+            standard_floor,
+            discount_floor,
+            salary_cap=standard_cap,
+        )
+        discount_cap = min(int(discount_cap), derived.discount_max)
+        discount_floor, discount_cap = clamp_discount_salary_window(
+            derived.discount_min,
+            discount_cap,
+            salary_cap=standard_cap,
+        )
+    return standard_floor, discount_floor, discount_cap
+
+
+def format_tiered_salary_caption(
+    standard_n: int,
+    discount_n: int,
+    ranges: TieredSalaryRanges,
+) -> str:
+    """Caption under the two salary fields, omitting a tier with zero lineups."""
+    parts: List[str] = []
+    standard_n = int(standard_n)
+    discount_n = int(discount_n)
+    if standard_n:
+        label = "lineup" if standard_n == 1 else "lineups"
+        parts.append(
+            f"{standard_n} {label} at ${int(ranges.standard_min):,}–${int(ranges.standard_max):,}"
+        )
+    if discount_n:
+        label = "lineup" if discount_n == 1 else "lineups"
+        parts.append(
+            f"{discount_n} {label} at ${int(ranges.discount_min):,}–${int(ranges.discount_max):,}"
+        )
+    return "; ".join(parts)
 
 
 # Game-script portfolios share at most this many players across every bucket.
@@ -4281,11 +4396,12 @@ def optimize_tiered_salaries(
     """
     standard_n, discount_n = tiered_lineup_counts(total_n, leave_money_ratio)
     standard_cap = int(standard_cap)
-    discount_cap = int(discount_cap)
-    discount_floor = int(discount_floor)
-    standard_floor = validate_standard_tier_floor(standard_floor, standard_cap)
-    if discount_floor > discount_cap:
-        raise ValueError("discount_floor cannot exceed discount_cap")
+    standard_floor, discount_floor, discount_cap = resolve_tiered_salary_windows(
+        standard_floor,
+        discount_floor,
+        discount_cap,
+        standard_cap=standard_cap,
+    )
 
     previous_min = optimizer.min_salary_cap
     previous_max = optimizer.max_salary_cap
@@ -4437,7 +4553,12 @@ def optimize_preference_shares(
         tiered=bool(tiered),
         leave_money_ratio=float(leave_money_ratio),
     )
-    standard_floor = validate_standard_tier_floor(standard_floor, standard_cap)
+    standard_floor, discount_floor, discount_cap = resolve_tiered_salary_windows(
+        standard_floor,
+        discount_floor,
+        discount_cap,
+        standard_cap=standard_cap,
+    )
     previous_min = optimizer.min_salary_cap
     previous_max = optimizer.max_salary_cap
     previous_size = getattr(optimizer, "portfolio_size", None)
