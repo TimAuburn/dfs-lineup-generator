@@ -1,7 +1,8 @@
 """Showdown FLEX columns follow salary, then name, then player ID.
 
 The solver row order is left alone. Display rows and the DraftKings upload
-file both read the same ordered roster. Classic slots stay where they are.
+file both read the same ordered roster. Classic FLEX placement is handled
+separately and does not use this Showdown salary order.
 """
 
 from __future__ import annotations

@@ -109,6 +109,7 @@ from .showdown_rules import (
     canonical_team_splits,
     stored_team_split,
 )
+from .classic_flex import order_classic_flex
 from .presets import ContestFormat
 from .showdown_order import order_showdown_roster
 
@@ -1389,8 +1390,19 @@ class BaseNFLOptimizer:
             max_allowed=0,
         )
 
+    def _game_info_by_id(self) -> dict[str, object]:
+        pool = self._player_df
+        if pool is None or pool.empty or "ID" not in pool.columns or "Game Info" not in pool.columns:
+            return {}
+        return {
+            str(player_id): game
+            for player_id, game in zip(pool["ID"].tolist(), pool["Game Info"].tolist())
+        }
+
     def format_lineup(self, lineup) -> pd.DataFrame:
         """Format a pydfs Lineup as a roster DataFrame."""
+        classic = ContestFormat(self.contest_format) is ContestFormat.CLASSIC
+        game_by_id = self._game_info_by_id() if classic else {}
         rows = []
         for player in lineup.lineup:
             football_pos = (
@@ -1398,24 +1410,27 @@ class BaseNFLOptimizer:
                 if getattr(player, "original_positions", None)
                 else "/".join(player.positions)
             )
-            rows.append(
-                {
-                    "Slot": player.lineup_position,
-                    "ID": player.id,
-                    "Name": player.full_name,
-                    "Name + ID": f"{player.full_name} ({player.id})",
-                    "Position": football_pos,
-                    "Team": player.team,
-                    "Salary": int(player.salary),
-                    "Projection": float(player.fppg),
-                    "Opponent": _opponent_team(player) or "",
-                }
-            )
+            row = {
+                "Slot": player.lineup_position,
+                "ID": player.id,
+                "Name": player.full_name,
+                "Name + ID": f"{player.full_name} ({player.id})",
+                "Position": football_pos,
+                "Team": player.team,
+                "Salary": int(player.salary),
+                "Projection": float(player.fppg),
+                "Opponent": _opponent_team(player) or "",
+            }
+            if classic:
+                row["Game Info"] = game_by_id.get(str(player.id), "")
+            rows.append(row)
         df = pd.DataFrame(rows)
         spent = int(lineup.salary_costs)
         df.attrs["salary"] = spent
         df.attrs["projection"] = float(lineup.fantasy_points_projection)
         df.attrs["salary_remaining"] = int(self.salary_cap) - spent
+        if classic:
+            df = order_classic_flex(df)
         return df
 
     def _prior_frames(self, existing: Optional[Sequence[pd.DataFrame]]) -> List[pd.DataFrame]:

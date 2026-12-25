@@ -68,8 +68,12 @@ MAIN_CASH_CSV = "9b1614d798c5819fcf0be8f831d38f1ee25a323aa01c12932446b471049272f
 MAIN_SHOWDOWN_CASH_CSV = "86f97c743ee8fc958a82bac7b4ccec9b519187e6dca0d3f80ed7b637030c489a"
 # One tight end per lineup. The previous hash, when FLEX could take a second
 # tight end, was fa796590470cf9dc48fb533fd6d311e49711384a9c51be93ae2d7616481a6c6d.
-MAIN_SMALL_GPP_CSV = "7eb6d79c4bae8e22fb207c3340f0038018a8452aff350d932342a04457114176"
-MAIN_LARGE_GPP_CSV = "a39e4aea971f8aeb6b44d09f78baeeef06d4cfec480fdc5000deffca8efe1236"
+# Same seed-42 rosters as main. Classic FLEX now holds the latest-starting
+# player at the FLEX position, so these hashes differ from the solver slot order:
+# small 7eb6d79c4bae8e22fb207c3340f0038018a8452aff350d932342a04457114176
+# large a39e4aea971f8aeb6b44d09f78baeeef06d4cfec480fdc5000deffca8efe1236
+MAIN_SMALL_GPP_CSV = "e915fe2814c0a1c9a915a9326ba7559951f6aba1fcb0b457e2f56c8e04eb94c5"
+MAIN_LARGE_GPP_CSV = "9e35d66655dcb4928692b104f9d609f58a03e6552ad0b039e1eb7212b632ce6e"
 MAIN_SHOWDOWN_GPP_CSV = "ca1c1d108254474e30b53e304eabb040be834045eed4e19e43c72f5030f0578b"
 
 

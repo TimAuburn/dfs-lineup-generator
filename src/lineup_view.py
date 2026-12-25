@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from .classic_flex import order_classic_flex, with_lineup_game_info
 from .names import person_key
 from .showdown_order import order_showdown_roster
 
@@ -94,9 +95,11 @@ def lineup_detail_frame(lineup: pd.DataFrame, pool: pd.DataFrame | None) -> pd.D
 
     Salary remaining is a lineup total, so it is not repeated on every player.
     Delta is included when the pool already has that adjustment.
-    Showdown FLEX rows follow the shared salary order. Classic rows do not.
+    Showdown FLEX rows follow the shared salary order. Classic FLEX takes the
+    latest-starting player at that FLEX position.
     """
     lineup = order_showdown_roster(lineup)
+    lineup = order_classic_flex(with_lineup_game_info(lineup, pool))
     columns = [name for name in ("Slot", "Name", "Team", "Salary", "Projection") if name in lineup.columns]
     view = lineup.loc[:, columns].copy()
     if (

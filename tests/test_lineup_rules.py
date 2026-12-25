@@ -53,9 +53,11 @@ MOCK_SHOWDOWN = Path(__file__).parent / "mock_dk_showdown.csv"
 
 # main at e0724cf, Large-Field GPP, seed 42, lineup count 3 (the preset's
 # stack-exposure cap stops the batch at 2). Slot order is the DraftKings roster.
+# The second lineup is the same nine players as main; CeeDee Lamb moved from
+# WR to FLEX and Jerry Jeudy filled the vacated WR slot.
 MAIN_LARGE_IDS = [
     ["1001", "2005", "2006", "3007", "3015", "3003", "4001", "3009", "5002"],
-    ["1003", "2001", "2006", "3002", "3011", "3007", "4005", "3015", "5003"],
+    ["1003", "2001", "2006", "3011", "3007", "3015", "4005", "3002", "5003"],
 ]
 MAIN_CASH_IDS = ["1001", "2001", "2003", "3012", "3013", "3009", "4004", "2002", "5006"]
 MAIN_SHOWDOWN_IDS = ["91003", "92006", "95002", "93010", "91002", "92008"]
