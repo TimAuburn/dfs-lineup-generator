@@ -67,6 +67,7 @@ from .optimizer import (
     GameScriptBucket,
     begin_capacity_budget,
     capacity_timed_out,
+    clamp_discount_salary_window,
     clear_capacity_timeout,
     even_lineup_counts,
     optimize_game_scripts,
@@ -605,9 +606,14 @@ def _clear_packing(optimizer) -> None:
 
 def _window_singles(optimizer, plan: SolvePlan, cap: int):
     """Distinct lineups that fit either tier's salary window."""
+    discount_floor, discount_cap = clamp_discount_salary_window(
+        plan.discount_floor,
+        plan.discount_cap,
+        salary_cap=int(plan.standard_cap),
+    )
     windows = (
         (int(plan.standard_floor), int(plan.standard_cap)),
-        (int(plan.discount_floor), int(plan.discount_cap)),
+        (discount_floor, discount_cap),
     )
     return _union_searches(
         optimizer,

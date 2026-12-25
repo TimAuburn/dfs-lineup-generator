@@ -711,7 +711,10 @@ def test_large_gpp_ui_shows_the_new_controls():
     assert "Apply Vegas implied-total adjustments" in toggle_labels
     assert "Apply weather wind adjustments" in toggle_labels
     salary_labels = [item.label for item in at.number_input]
-    assert "Standard salary floor" in salary_labels
+    assert "Standard min salary" in salary_labels
+    assert "Discount min salary" in salary_labels
+    assert "Discount floor" not in salary_labels
+    assert "Discount Cap Ceiling" not in salary_labels
     stack = next(
         box for box in at.checkbox if box.label == "Per-team stack cap"
     )
@@ -739,9 +742,13 @@ def test_large_gpp_ui_shows_the_new_controls():
     assert vegas.value is True
     assert weather.value is True
     floor = next(
-        item for item in at.number_input if item.label == "Standard salary floor"
+        item for item in at.number_input if item.label == "Standard min salary"
     )
     assert int(floor.value) == 49_800
+    discount = next(
+        item for item in at.number_input if item.label == "Discount min salary"
+    )
+    assert int(discount.value) == 49_200
     stack.uncheck()
     at.run(timeout=90)
     assert not at.exception

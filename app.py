@@ -108,9 +108,11 @@ from src.lineup_rules import ConstructionSettings as _ConstructionSettings
 from src.optimizer import (
     DK_SALARY_CAP,
     STANDARD_TIER_FLOOR,
+    TIERED_SALARY_INPUT_MIN,
+    derive_tiered_salary_ranges,
+    format_tiered_salary_caption,
     quarterbacks_removed_under_projection_floor,
     GameScriptBucket,
-    validate_standard_tier_floor,
     classic_gpp_rule_check,
     default_starting_quarterbacks,
     drop_backup_players,
@@ -2426,46 +2428,66 @@ with st.sidebar:
         disabled=not enable_tiered_salary,
         key=_preset_key(preset, "leave_money_pct"),
     )
-    discount_floor = st.number_input(
-        "Discount floor",
-        min_value=40_000,
-        max_value=DK_SALARY_CAP,
-        value=int(preset_cfg.tiered_discount_floor),
-        step=100,
-        disabled=not enable_tiered_salary,
-        key=_preset_key(preset, "discount_floor"),
-        help="Minimum salary for lineups that leave money on the table.",
+    standard_min_key = _preset_key(preset, "standard_min_salary")
+    discount_min_key = _preset_key(preset, "discount_min_salary")
+    preset_ranges = derive_tiered_salary_ranges(
+        int(preset_cfg.standard_tier_floor),
+        int(preset_cfg.tiered_discount_floor),
     )
-    discount_cap = st.number_input(
-        "Discount Cap Ceiling",
-        min_value=40_000,
-        max_value=DK_SALARY_CAP,
-        value=int(preset_cfg.tiered_discount_cap),
-        step=100,
-        disabled=not enable_tiered_salary,
-        key=_preset_key(preset, "discount_cap"),
-        help="Maximum salary for lineups that leave money on the table.",
+    if standard_min_key not in st.session_state:
+        st.session_state[standard_min_key] = int(preset_ranges.standard_min)
+    if discount_min_key not in st.session_state:
+        st.session_state[discount_min_key] = int(preset_ranges.discount_min)
+    # Clamp stale widget values before render. Lowering Standard min salary
+    # would otherwise leave Discount min salary above the new max_value.
+    clamped_inputs = derive_tiered_salary_ranges(
+        st.session_state[standard_min_key],
+        st.session_state[discount_min_key],
     )
+    st.session_state[standard_min_key] = int(clamped_inputs.standard_min)
+    st.session_state[discount_min_key] = int(clamped_inputs.discount_min)
     standard_tier_floor = st.number_input(
-        "Standard salary floor",
-        min_value=40_000,
+        "Standard min salary",
+        min_value=TIERED_SALARY_INPUT_MIN,
         max_value=DK_SALARY_CAP,
-        value=int(preset_cfg.standard_tier_floor),
         step=100,
         disabled=not enable_tiered_salary,
-        key=_preset_key(preset, "standard_tier_floor"),
+        key=standard_min_key,
         help=(
-            "Minimum salary for the full-cap tier. Must be at or under the "
+            "Standard tier spends from this minimum up to the "
             f"${DK_SALARY_CAP:,} cap. Default is ${STANDARD_TIER_FLOOR:,}."
         ),
     )
-    try:
-        standard_tier_floor = validate_standard_tier_floor(
-            int(standard_tier_floor), DK_SALARY_CAP
-        )
-    except ValueError as exc:
-        st.error(str(exc))
-        standard_tier_floor = int(preset_cfg.standard_tier_floor)
+    standard_tier_floor = int(
+        derive_tiered_salary_ranges(int(standard_tier_floor), TIERED_SALARY_INPUT_MIN).standard_min
+    )
+    discount_max_value = int(
+        derive_tiered_salary_ranges(int(standard_tier_floor), TIERED_SALARY_INPUT_MIN).discount_max
+    )
+    clamped_discount = derive_tiered_salary_ranges(
+        int(standard_tier_floor),
+        st.session_state[discount_min_key],
+    )
+    st.session_state[discount_min_key] = int(clamped_discount.discount_min)
+    discount_floor = st.number_input(
+        "Discount min salary",
+        min_value=TIERED_SALARY_INPUT_MIN,
+        max_value=discount_max_value,
+        step=100,
+        disabled=not enable_tiered_salary,
+        key=discount_min_key,
+        help=(
+            "Discount tier spends from this minimum up to "
+            f"${discount_max_value:,} (Standard min salary minus $100)."
+        ),
+    )
+    tier_ranges = derive_tiered_salary_ranges(
+        int(standard_tier_floor),
+        int(discount_floor),
+    )
+    standard_tier_floor = int(tier_ranges.standard_min)
+    discount_floor = int(tier_ranges.discount_min)
+    discount_cap = int(tier_ranges.discount_max)
     if game_script_buckets is not None and enable_tiered_salary:
         st.caption(
             "Game-script allocation uses each game's salary cap. "
@@ -2475,12 +2497,7 @@ with st.sidebar:
         full_cap_n, discount_n = tiered_lineup_counts(
             int(lineup_count), float(leave_money_pct) / 100.0
         )
-        full_label = "lineup" if full_cap_n == 1 else "lineups"
-        discount_label = "lineup" if discount_n == 1 else "lineups"
-        st.caption(
-            f"{full_cap_n} {full_label} at ${int(standard_tier_floor):,}–${DK_SALARY_CAP:,}; "
-            f"{discount_n} {discount_label} at ${int(discount_floor):,}–${int(discount_cap):,}."
-        )
+        st.caption(format_tiered_salary_caption(full_cap_n, discount_n, tier_ranges))
 
     with st.expander("Advanced overrides", expanded=False):
         jitter_seed = st.number_input(
@@ -2660,9 +2677,9 @@ with st.sidebar:
     if enable_tiered_salary and not tiered_changed:
         tiered_changed = (
             int(leave_money_pct) != int(round(float(preset_cfg.tiered_leave_ratio) * 100))
-            or int(discount_floor) != int(preset_cfg.tiered_discount_floor)
-            or int(discount_cap) != int(preset_cfg.tiered_discount_cap)
-            or int(standard_tier_floor) != int(preset_cfg.standard_tier_floor)
+            or int(discount_floor) != int(preset_ranges.discount_min)
+            or int(discount_cap) != int(preset_ranges.discount_max)
+            or int(standard_tier_floor) != int(preset_ranges.standard_min)
         )
     if tiered_changed:
         all_changed.append("Tiered salary")
