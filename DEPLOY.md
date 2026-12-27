@@ -60,6 +60,11 @@ When `DATABASE_URL` is unset, the app keeps using local SQLite at
 `data/dfs_tracker.db`. The Community Cloud filesystem is ephemeral, so that
 file is temporary unless Postgres is configured.
 
+The same `DATABASE_URL` secret also stores each Generate click in
+`streamlit_slate_snapshots`: the exact uploaded DraftKings salary CSV and the
+generated lineup JSON. A missing URL or a Neon error does not stop lineup
+generation.
+
 On the local Windows PC, `scripts/sync_contests.py` and
 `scripts/harvest_contests.py` always write `data/dfs_tracker.db` first,
 including full `contest_standings`. When `DATABASE_URL` is set, harvest also

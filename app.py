@@ -49,6 +49,11 @@ from src.salary_history import (
     persist_salary_snapshots_local_first,
     snapshot_rows_from_pool,
 )
+from src.slate_snapshot_store import (
+    SNAPSHOT_CAPTION_KEY,
+    persist_generated_slate_snapshot,
+    remember_uploaded_salary,
+)
 from src.data_loader import (
     apply_low_total_kicker_cap,
     kicker_captain_exposure_cap,
@@ -279,6 +284,10 @@ def _init_state() -> None:
         "ownership_prediction_error": None,
         "ownership_model_contest_type": None,
         "ownership_applied_signature": None,
+        "uploaded_salary_bytes": None,
+        "uploaded_salary_filename": None,
+        "uploaded_salary_pool_signature": None,
+        SNAPSHOT_CAPTION_KEY: None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -3086,6 +3095,12 @@ if view == "Player pool":
             st.session_state.sleeper_summary = sleeper_summary
             st.session_state.pool_signature = signature
             st.session_state.pool_source_name = str(getattr(uploaded, "name", "") or "DK salaries")
+            remember_uploaded_salary(
+                st.session_state,
+                filename=st.session_state.pool_source_name,
+                content=uploaded.getvalue(),
+                pool_signature=signature,
+            )
             if pool_changed:
                 st.session_state.ownership_overrides = []
                 st.session_state.ownership_applied_signature = None
@@ -3678,6 +3693,10 @@ if st.session_state.flash_success:
     st.success(st.session_state.flash_success)
     st.session_state.flash_success = None
 
+snapshot_caption = st.session_state.get(SNAPSHOT_CAPTION_KEY)
+if snapshot_caption:
+    st.caption(str(snapshot_caption))
+
 if settings_match_run and st.session_state.lineups:
     settings_note = "Actual is what these lineups were generated with."
 elif st.session_state.lineups and generated_run:
@@ -3984,6 +4003,27 @@ if generate:
             st.session_state.player_pool,
             "Showdown" if is_showdown else "Classic",
         )
+        try:
+            snapshot = persist_generated_slate_snapshot(
+                raw_csv_bytes=None,
+                source_filename=str(st.session_state.get("pool_source_name") or "") or None,
+                contest_type=contest_format.value,
+                mode=preset.value,
+                player_count=(
+                    None
+                    if st.session_state.player_pool is None
+                    else int(len(st.session_state.player_pool))
+                ),
+                lineups=generated,
+                preset=preset.value,
+                pool_signature=st.session_state.get("pool_signature"),
+                session=st.session_state,
+            )
+            st.session_state[SNAPSHOT_CAPTION_KEY] = snapshot.caption
+        except Exception:
+            st.session_state[SNAPSHOT_CAPTION_KEY] = (
+                "Cloud snapshot was not saved. Lineup generation finished normally."
+            )
         st.session_state.flash_success = (
             f"Generated {len(generated)} lineup(s) with preset "
             f"{PRESET_LABELS[preset]}{override_note}.{salary_note}"
