@@ -90,6 +90,16 @@ class EntryHistoryError(ValueError):
     """The entry history file could not be parsed."""
 
 
+class EntryHistoryTotals(NamedTuple):
+    """Fee, cash winnings, ticket winnings, net profit, and ROI."""
+
+    entry_fee: float
+    winnings: float
+    winnings_ticket: float
+    net_profit: float
+    roi: Optional[float]
+
+
 class ReconciliationResult(NamedTuple):
     """Parsed money totals compared with the raw CSV sums."""
 
@@ -103,6 +113,12 @@ class ReconciliationResult(NamedTuple):
     raw_entry_fee: float
     raw_winnings: float
     raw_winnings_ticket: float
+    net_profit_diff: float = 0.0
+    roi_diff: Optional[float] = 0.0
+    parsed_net_profit: float = 0.0
+    parsed_roi: Optional[float] = None
+    raw_net_profit: float = 0.0
+    raw_roi: Optional[float] = None
 
 
 def parse_entry_history(
@@ -140,29 +156,57 @@ def reconcile_entry_history(
     matches within half a cent.
     """
     raw_fee, raw_winnings, raw_ticket = _raw_money_totals(source)
-    parsed_fee = _sum_money(row.get("entry_fee") for row in rows)
-    parsed_winnings = _sum_money(row.get("winnings") for row in rows)
-    parsed_ticket = _sum_money(row.get("winnings_ticket") for row in rows)
-    fee_diff = round(parsed_fee - raw_fee, 10)
-    winnings_diff = round(parsed_winnings - raw_winnings, 10)
-    ticket_diff = round(parsed_ticket - raw_ticket, 10)
+    parsed = summarize_entry_history(rows)
+    raw = _totals_from_money(raw_fee, raw_winnings, raw_ticket)
+    fee_diff = round(parsed.entry_fee - raw.entry_fee, 10)
+    winnings_diff = round(parsed.winnings - raw.winnings, 10)
+    ticket_diff = round(parsed.winnings_ticket - raw.winnings_ticket, 10)
+    net_diff = round(parsed.net_profit - raw.net_profit, 10)
+    roi_diff = _optional_diff(parsed.roi, raw.roi)
+    roi_ok = (
+        parsed.roi is None and raw.roi is None
+    ) or (
+        parsed.roi is not None
+        and raw.roi is not None
+        and abs(parsed.roi - raw.roi) <= CENT_TOLERANCE
+    )
     ok = (
         abs(fee_diff) <= CENT_TOLERANCE
         and abs(winnings_diff) <= CENT_TOLERANCE
         and abs(ticket_diff) <= CENT_TOLERANCE
+        and abs(net_diff) <= CENT_TOLERANCE
+        and roi_ok
     )
     return ReconciliationResult(
         ok=ok,
         entry_fee_diff=fee_diff,
         winnings_diff=winnings_diff,
         winnings_ticket_diff=ticket_diff,
-        parsed_entry_fee=parsed_fee,
-        parsed_winnings=parsed_winnings,
-        parsed_winnings_ticket=parsed_ticket,
-        raw_entry_fee=raw_fee,
-        raw_winnings=raw_winnings,
-        raw_winnings_ticket=raw_ticket,
+        parsed_entry_fee=parsed.entry_fee,
+        parsed_winnings=parsed.winnings,
+        parsed_winnings_ticket=parsed.winnings_ticket,
+        raw_entry_fee=raw.entry_fee,
+        raw_winnings=raw.winnings,
+        raw_winnings_ticket=raw.winnings_ticket,
+        net_profit_diff=net_diff,
+        roi_diff=roi_diff,
+        parsed_net_profit=parsed.net_profit,
+        parsed_roi=parsed.roi,
+        raw_net_profit=raw.net_profit,
+        raw_roi=raw.roi,
     )
+
+
+def summarize_entry_history(rows: Sequence[Mapping[str, Any]]) -> EntryHistoryTotals:
+    """Sum fees and winnings, then compute net profit and ROI.
+
+    Ticket winnings count toward profit. ROI is ``None`` when cash fees are
+    zero, including a history made up entirely of ticket entries.
+    """
+    fee = _sum_money(row.get("entry_fee") for row in rows)
+    winnings = _sum_money(row.get("winnings") for row in rows)
+    ticket = _sum_money(row.get("winnings_ticket") for row in rows)
+    return _totals_from_money(fee, winnings, ticket)
 
 
 def classify_slate_type(game_type: object, contest_name: object = "") -> str:
@@ -451,3 +495,23 @@ def _sum_money(values: Iterable[object]) -> float:
         except (TypeError, ValueError):
             continue
     return total
+
+
+def _totals_from_money(fee: float, winnings: float, ticket: float) -> EntryHistoryTotals:
+    net = winnings + ticket - fee
+    roi = None if abs(fee) <= CENT_TOLERANCE else (net / fee)
+    return EntryHistoryTotals(
+        entry_fee=fee,
+        winnings=winnings,
+        winnings_ticket=ticket,
+        net_profit=net,
+        roi=roi,
+    )
+
+
+def _optional_diff(parsed: Optional[float], raw: Optional[float]) -> Optional[float]:
+    if parsed is None and raw is None:
+        return 0.0
+    if parsed is None or raw is None:
+        return None
+    return round(parsed - raw, 10)

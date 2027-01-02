@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import os
 import sqlite3
+from email.message import Message
 from pathlib import Path
+from urllib.error import HTTPError
 
 from src.database import (
     _MY_CONTEST_ENTRY_UPSERT_SQL,
@@ -17,6 +21,7 @@ from src.entry_history import (
     classify_slate_type,
     parse_entry_history,
     reconcile_entry_history,
+    summarize_entry_history,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +49,15 @@ entry key,Sport,Game Type,Contest Name,Contest Key,Contest Date EST,Finish,Point
 """
 
 BOM_CSV = "\ufeff" + STANDARD_CSV
+
+REAL_EXPORT_CSV = """\
+"Sport","Game_Type","Entry_Key","Entry","Contest_Key","Contest_Date_EST","Place","Points","Winnings_Non_Ticket","Winnings_Ticket","Contest_Entries","Entry_Fee","Prize_Pool","Places_Paid"
+"NFL","Classic","1001","NFL $15K mini-MAX","2001","2026-12-31 20:15:00","12","153.4","$25.00","$0.00","1189","$10.00","$15,000.00","250"
+"NFL","Showdown Captain Mode","1002","NFL Showdown $5 Double Up","2002","2026-12-31 20:15:00","1","146.95","$1,200,000.00","$0.00","80","$5.00","$400.00","35"
+"NFL","In-Game Showdown (H2)","1003","NFL In-Game Showdown","2003","2026-12-31 20:15:00","8","72.08","$0.00","$0.00","50","$3.00","$100.00","10"
+"NFL","Classic","1004","NFL $1M Millionaire Maker","2004","2026-12-31 20:15:00","1500","65","$0.00","$0.00","150000","$20.00","$1,000,000.00","30000"
+"NFL","Classic","1005","NFL Zero Points","2005","2026-12-31 20:15:00","99","0","$0.00","$9.65","500","$1.00","$500.00","100"
+"""
 
 
 def _write_csv(path: Path, text: str) -> Path:
@@ -158,6 +172,8 @@ def test_slate_type_and_contest_tier_classification():
     assert classify_slate_type("Classic") == "Classic"
     assert classify_slate_type("Showdown Captain Mode") == "Showdown"
     assert classify_slate_type("Showdown") == "Showdown"
+    assert classify_slate_type("In-Game Showdown (H2)") == "Showdown"
+    assert classify_slate_type("In-Game Showdown") == "Showdown"
     assert classify_slate_type("Tiers") == "Other"
     assert classify_slate_type("", "NFL Classic Main") == "Classic"
 
@@ -188,6 +204,12 @@ def test_reconciliation_matches_raw_csv_to_the_cent_and_detects_mismatch():
     assert matched.parsed_entry_fee == 31.0
     assert matched.parsed_winnings == 1029.50
     assert matched.parsed_winnings_ticket == 10.0
+    assert matched.net_profit_diff == 0.0
+    assert matched.roi_diff == 0.0
+    assert matched.parsed_net_profit == 1008.50
+    totals = summarize_entry_history(rows)
+    assert totals.net_profit == 1008.50
+    assert totals.roi == 1008.50 / 31.0
 
     broken = [dict(row) for row in rows]
     broken[0]["winnings"] = 26.0
@@ -399,3 +421,266 @@ def test_dual_write_keeps_sqlite_when_postgres_fails(tmp_path, monkeypatch):
     assert "dual-secret" not in error
     assert secret not in error
     assert len(_sqlite_rows(db_path)) == 6
+
+
+def test_real_export_shape_quoted_headers_showdown_variants_and_money():
+    payload = "\ufeff" + REAL_EXPORT_CSV
+    rows = parse_entry_history(payload)
+    assert [row["entry_key"] for row in rows] == ["1001", "1002", "1003", "1004", "1005"]
+    classic = rows[0]
+    assert classic["slate_type"] == "Classic"
+    assert classic["entry_fee"] == 10.0
+    assert classic["winnings"] == 25.0
+    assert classic["winnings_ticket"] == 0.0
+    assert classic["points"] == 153.4
+    assert classic["entry_date"] == "2026-12-31T20:15:00"
+
+    showdown = rows[1]
+    assert showdown["slate_type"] == "Showdown"
+    assert showdown["contest_tier"] == "Cash"
+    assert showdown["winnings"] == 1200000.0
+    assert showdown["points"] == 146.95
+
+    ingame = rows[2]
+    assert ingame["game_type"] == "In-Game Showdown (H2)"
+    assert ingame["slate_type"] == "Showdown"
+    assert ingame["contest_tier"] == "Small/Mid GPP"
+    assert ingame["winnings"] == 0.0
+    assert ingame["winnings_ticket"] == 0.0
+    assert ingame["points"] == 72.08
+
+    millionaire = rows[3]
+    assert millionaire["points"] == 65.0
+    assert millionaire["contest_tier"] == "Large GPP"
+    zero = rows[4]
+    assert zero["points"] == 0.0
+    assert zero["winnings_ticket"] == 9.65
+
+    check = reconcile_entry_history(rows, payload)
+    assert check.ok is True
+    assert check.entry_fee_diff == 0.0
+    assert check.winnings_diff == 0.0
+    assert check.winnings_ticket_diff == 0.0
+    assert check.net_profit_diff == 0.0
+    assert check.parsed_entry_fee == 39.0
+    assert check.parsed_winnings == 1200025.0
+    assert check.parsed_winnings_ticket == 9.65
+    assert check.parsed_net_profit == 1199995.65
+
+
+def test_redact_url_strips_userinfo_and_query_tokens():
+    redacted = sync.redact_url(
+        "https://user:secret@www.draftkings.com/mycontests/historycsv"
+        "?token=super-secret-token&contest=1&session=abc"
+    )
+    assert redacted == (
+        "https://www.draftkings.com/mycontests/historycsv"
+        "?token=%5Bredacted%5D&contest=1&session=%5Bredacted%5D"
+    )
+    assert "super-secret-token" not in redacted
+    assert "user:secret" not in redacted
+    assert "abc" not in redacted
+
+
+def test_entry_history_url_cli_overrides_env(monkeypatch, tmp_path):
+    seen: dict[str, str] = {}
+
+    def fake_download(cookie, url=None):
+        seen["cookie"] = cookie
+        seen["url"] = url or ""
+        return REAL_EXPORT_CSV.encode("utf-8")
+
+    monkeypatch.setenv("DK_COOKIE", "session=secret-cookie")
+    monkeypatch.setenv(
+        "DK_ENTRY_HISTORY_URL",
+        "https://example.test/from-env.csv?token=env-token",
+    )
+    monkeypatch.setattr(sync, "download_entry_history", fake_download)
+    code = sync.main(
+        [
+            "--fetch",
+            "--url",
+            "https://example.test/from-cli.csv?token=cli-token",
+            "--db-path",
+            str(tmp_path / "dfs.db"),
+            "--no-postgres",
+        ]
+    )
+    assert code == 0
+    assert seen["url"] == "https://example.test/from-cli.csv?token=cli-token"
+    assert seen["cookie"] == "session=secret-cookie"
+
+
+def test_entry_history_url_env_override(monkeypatch, tmp_path):
+    seen: dict[str, str] = {}
+
+    def fake_download(cookie, url=None):
+        seen["url"] = url or ""
+        return STANDARD_CSV.encode("utf-8")
+
+    monkeypatch.setenv("DK_COOKIE", "session=secret-cookie")
+    monkeypatch.setenv(
+        "DK_ENTRY_HISTORY_URL",
+        "https://example.test/from-env.csv?token=env-token",
+    )
+    monkeypatch.setattr(sync, "download_entry_history", fake_download)
+    code = sync.main(
+        ["--fetch", "--db-path", str(tmp_path / "dfs.db"), "--no-postgres"]
+    )
+    assert code == 0
+    assert seen["url"] == "https://example.test/from-env.csv?token=env-token"
+
+
+class _FakeResponse:
+    def __init__(self, payload: bytes, *, status: int = 200, content_type: str = "text/csv", url: str = ""):
+        self._payload = payload
+        self.status = status
+        self.headers = {"Content-Type": content_type}
+        self._url = url
+
+    def read(self):
+        return self._payload
+
+    def geturl(self):
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+class _FakeOpener:
+    def __init__(self, result):
+        self.result = result
+        self.request = None
+
+    def open(self, request, timeout=60):
+        self.request = request
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _http_error(url: str, status: int, body: bytes = b"<!DOCTYPE html>") -> HTTPError:
+    headers = Message()
+    headers["Content-Type"] = "text/html; charset=utf-8"
+    return HTTPError(url, status, "error", headers, io.BytesIO(body))
+
+
+def test_fetch_http_errors_are_actionable_and_redact_secrets(monkeypatch, tmp_path, capsys):
+    cookie = "session=super-secret-cookie"
+    url = "https://www.draftkings.com/mycontests/historycsv?token=query-secret-token"
+    db_path = tmp_path / "dfs.db"
+
+    for status in (404, 401, 403):
+        opener = _FakeOpener(_http_error(url, status))
+        monkeypatch.setattr(sync, "build_opener", lambda *_args, **_kwargs: opener)
+        code = sync.sync_entry_history(
+            cookie=cookie,
+            db_path=db_path,
+            include_postgres=False,
+            url=url,
+        )
+        assert code == 1
+        captured = capsys.readouterr()
+        err = captured.err
+        assert f"HTTP status: {status}" in err
+        assert "https://www.draftkings.com/mycontests/historycsv" in err
+        assert "query-secret-token" not in err
+        assert "super-secret-cookie" not in err
+        assert "DK_COOKIE" not in err or "Refresh DK_COOKIE" in err
+        assert cookie not in err
+        assert cookie not in captured.out
+        if status == 404:
+            assert "DK_ENTRY_HISTORY_URL" in err
+            assert "--latest-download" in err
+        else:
+            assert "Refresh DK_COOKIE" in err
+            assert "--latest-download" in err
+
+
+def test_fetch_html_login_page_is_not_parsed_as_csv(monkeypatch, tmp_path, capsys):
+    cookie = "session=super-secret-cookie"
+    url = "https://www.draftkings.com/mycontests/historycsv?token=query-secret-token"
+    html = b"<!doctype html><html><title>Sign Up | DraftKings</title></html>"
+    opener = _FakeOpener(
+        _FakeResponse(html, status=200, content_type="text/html; charset=utf-8", url=url)
+    )
+    monkeypatch.setattr(sync, "build_opener", lambda *_args, **_kwargs: opener)
+    code = sync.sync_entry_history(
+        cookie=cookie,
+        db_path=tmp_path / "dfs.db",
+        include_postgres=False,
+        url=url,
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "HTML" in captured.err
+    assert "DraftKings login expired." in captured.err
+    assert "--latest-download" in captured.err
+    assert "query-secret-token" not in captured.err
+    assert cookie not in captured.err
+    assert not (tmp_path / "dfs.db").exists() or len(_sqlite_rows(tmp_path / "dfs.db")) == 0
+
+
+def test_latest_download_picks_newest_matching_csv(tmp_path, capsys):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    older = downloads / "draftkings-contest-entry-history.csv"
+    newer = downloads / "draftkings-contest-entry-history (1).csv"
+    newest = downloads / "draftkings-contest-entry-history (2).csv"
+    unrelated = downloads / "DKSalaries.csv"
+    older.write_text(STANDARD_CSV, encoding="utf-8")
+    newer.write_text(STANDARD_CSV.replace("1001", "1001"), encoding="utf-8")
+    newest.write_text(REAL_EXPORT_CSV, encoding="utf-8")
+    unrelated.write_text("not,entry,history\n", encoding="utf-8")
+    os.utime(older, (1_700_000_000, 1_700_000_000))
+    os.utime(newer, (1_700_000_100, 1_700_000_100))
+    os.utime(newest, (1_700_000_200, 1_700_000_200))
+    os.utime(unrelated, (1_800_000_000, 1_800_000_000))
+
+    chosen = sync.find_latest_entry_history_download(downloads)
+    assert chosen == newest
+
+    db_path = tmp_path / "dfs.db"
+    code = sync.main(
+        [
+            "--latest-download",
+            "--downloads-dir",
+            str(downloads),
+            "--db-path",
+            str(db_path),
+            "--no-postgres",
+        ]
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "Using latest download:" in captured.out
+    assert "draftkings-contest-entry-history (2).csv" in captured.out
+    assert "Parsed 5 rows. Upserted 5. Reconciliation $0.00 ok." in captured.out
+    stored = _sqlite_rows(db_path)
+    assert [row["entry_key"] for row in stored] == ["1001", "1002", "1003", "1004", "1005"]
+    assert stored[2]["slate_type"] == "Showdown"
+
+
+def test_latest_download_errors_when_no_matching_file(tmp_path, capsys):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    (downloads / "notes.csv").write_text("a,b\n", encoding="utf-8")
+    code = sync.main(
+        [
+            "--latest-download",
+            "--downloads-dir",
+            str(downloads),
+            "--db-path",
+            str(tmp_path / "dfs.db"),
+            "--no-postgres",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "draftkings-contest-entry-history*.csv" in captured.err
+    assert "--latest-download" in captured.err
+    assert "DK_COOKIE" not in captured.err
