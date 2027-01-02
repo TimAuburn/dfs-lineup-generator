@@ -143,6 +143,63 @@ has quit, delete `launcher\logs\launch.lockdir` and try again. That folder is
 only the single-launch lock. Deleting it does not change your code. An idle
 exit removes it as well, so the next double-click can start again.
 
+## Entry history and ROI sync
+
+`scripts/sync_entry_history.py` imports a DraftKings contest entry history CSV
+into local SQLite and, when `DATABASE_URL` is set, Neon. Rows upsert on
+`Entry_Key`, so a later download updates the same entries instead of
+double-counting fees or winnings.
+
+The reliable flow is a browser download, then a local import:
+
+1. On DraftKings desktop, open **My Contests → History → Download Entry History**.
+   The file is named `draftkings-contest-entry-history.csv`. A second download
+   in the same folder becomes `draftkings-contest-entry-history (1).csv`.
+2. Import the newest matching file:
+
+   ```bat
+   .\venv\Scripts\python.exe scripts\sync_entry_history.py --latest-download
+   ```
+
+   `--downloads-dir` defaults to `%USERPROFILE%\Downloads` on Windows and
+   `~/Downloads` elsewhere. The script reads the newest matching CSV, checks
+   the header, and leaves the download in place.
+
+   `scripts\sync_entry_history_latest.bat` is a 1-click wrapper around that
+   same command. It uses `.venv` when that folder exists, otherwise `venv`.
+
+`--fetch` still tries a logged-in CSV download with `DK_COOKIE`. As of
+2027-01-02, `https://www.draftkings.com/entry/history/download` returns HTTP
+404. `https://www.draftkings.com/mycontests/historycsv` login-gates
+unauthenticated requests with an HTML signup page; cookie-authenticated CSV
+download from that path was not verified here. If `--fetch` fails, use
+`--latest-download`. To try another CSV URL without editing code:
+
+```bat
+set DK_ENTRY_HISTORY_URL=https://www.draftkings.com/mycontests/historycsv
+.\venv\Scripts\python.exe scripts\sync_entry_history.py --fetch
+```
+
+`--url` overrides the environment variable. Error messages print the URL with
+query tokens removed and never print `DK_COOKIE` or `DATABASE_URL`.
+
+### Windows Task Scheduler
+
+Create a Basic Task that runs after you download a fresh CSV, or on a
+schedule if you download first:
+
+- Program: `C:\path\to\dfs-lineup-generator\venv\Scripts\python.exe`
+  (or `.venv\Scripts\python.exe`)
+- Arguments: `scripts\sync_entry_history.py --latest-download`
+- Start in: `C:\path\to\dfs-lineup-generator`
+
+The task only reads the newest matching download and upserts the archive. It
+does not delete files, rewrite `.env`, or require the working directory to be
+the project folder beyond **Start in**. Keep `DK_COOKIE` and `DATABASE_URL` in
+`.env`; do not put those values in the Task Scheduler arguments.
+
+A local file import still works with `--csv path\to\file.csv`.
+
 ## Tests
 
 ```bash

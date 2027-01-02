@@ -67,6 +67,13 @@ upserts `slates` and `player_performance` to Postgres and skips opponent
 standings. A Postgres failure is logged without the connection string, and
 the local SQLite save is kept.
 
+`scripts/sync_entry_history.py --latest-download` imports the newest
+`draftkings-contest-entry-history*.csv` from the Downloads folder into
+`my_contest_entries` in SQLite and, when `DATABASE_URL` is set, Neon.
+`--fetch` needs `DK_COOKIE` and a working CSV URL (`DK_ENTRY_HISTORY_URL` or
+`--url`). Prefer `--latest-download` when DraftKings returns 404, 401, 403,
+or an HTML login page. See the README section **Entry history and ROI sync**.
+
 Copy an existing local archive into Neon with:
 
 ```bash
